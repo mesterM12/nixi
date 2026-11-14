@@ -2,6 +2,11 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
 import { database, defaultDownloadDir } from "./config";
 import type { Job, Settings } from "./types";
+import {
+  PersistedJob,
+  PersistedSettings,
+} from "./effect/validation";
+import { Schema } from "effect";
 
 /** Synchronous persistence contract implemented by `Store`. The Effect
  * `JobStore` service (src/effect/job-store.ts) wraps any implementation. */
@@ -49,7 +54,7 @@ export class Store implements StorePort {
     return (
       this.db.prepare("SELECT data FROM jobs").all() as { data: string }[]
     )
-      .map((row) => JSON.parse(row.data))
+      .map((row) => Schema.decodeUnknownSync(PersistedJob)(JSON.parse(row.data)) as Job)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   save(job: Job) {
@@ -60,7 +65,9 @@ export class Store implements StorePort {
   }
   settings(): Settings {
     const row = this.readSettings.get() as { data: string } | undefined;
-    return row ? JSON.parse(row.data) : defaultSettings();
+    return row
+      ? (Schema.decodeUnknownSync(PersistedSettings)(JSON.parse(row.data)) as Settings)
+      : defaultSettings();
   }
   saveSettings(value: Settings) {
     this.writeSettings.run(JSON.stringify(value));

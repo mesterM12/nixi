@@ -34,6 +34,47 @@ export const Format = Schema.Literals(formats);
 export const Quality = Schema.Literals(qualities);
 export const Browser = Schema.Literals(browsers);
 
+/** Schemas for values crossing the SQLite JSON persistence boundary. */
+export const PersistedOptions = Schema.Struct({
+  format: Format,
+  quality: Quality,
+  playlist: Schema.Boolean,
+  cookiesBrowser: Browser,
+  subtitles: Schema.Boolean,
+});
+export const PersistedSettings = Schema.Struct({
+  ...PersistedOptions.fields,
+  downloadDir: Schema.String,
+  concurrency: Schema.Int,
+});
+export const DownloadFile = Schema.Struct({
+  path: Schema.String,
+  name: Schema.String,
+  size: Schema.Number,
+});
+export const JobStatus = Schema.Literals([
+  "queued", "extracting", "downloading", "processing", "completed", "failed", "cancelled",
+] as const);
+export const PersistedJob = Schema.Struct({
+  id: Schema.String,
+  url: Schema.String,
+  title: Schema.String,
+  site: Schema.String,
+  thumbnail: Schema.NullOr(Schema.String),
+  status: JobStatus,
+  options: PersistedOptions,
+  directory: Schema.String,
+  progress: Schema.Number,
+  speed: Schema.NullOr(Schema.Number),
+  eta: Schema.NullOr(Schema.Number),
+  files: Schema.Array(DownloadFile),
+  error: Schema.NullOr(Schema.String),
+  logs: Schema.String,
+  queuedAt: Schema.optional(Schema.Number),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+
 const notAbsolute = "The download folder must start with / or ~/.";
 
 /** A user-supplied download folder: non-blank, free of control characters,
