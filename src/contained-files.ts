@@ -171,9 +171,14 @@ export function inspectContainedFile(
   path: string,
 ): ContainedFile {
   if (!isAbsolute(directory) || !isAbsolute(path)) throw unsafe(OUTSIDE);
-  const rel = relative(directory, path);
+  // Normalize before the containment check. Otherwise a lexical `..` can
+  // escape the capture directory while each lstat below still sees a real
+  // directory (for example, capture/sub/../sibling).
+  const normalizedDirectory = resolve(directory);
+  const normalizedPath = resolve(path);
+  const rel = relative(normalizedDirectory, normalizedPath);
   if (isOutside(rel)) throw unsafe(OUTSIDE);
-  let current = resolveCaptureDirectory(directory);
+  let current = resolveCaptureDirectory(normalizedDirectory);
   const parts = rel.split(sep);
   let stats: Stats | undefined;
   for (const [index, part] of parts.entries()) {

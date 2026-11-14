@@ -7,7 +7,7 @@ import {
   rmdirSync,
 } from "node:fs";
 import type { Job } from "./types";
-import { join, basename, dirname, relative, isAbsolute } from "node:path";
+import { join, basename, dirname, relative, sep, resolve } from "node:path";
 
 export function createCaptureDirectory(
   root: string,
@@ -56,10 +56,20 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
     if (!Number.isFinite(date.getTime()))
       throw new Error("A capture has an invalid date.");
     const files = job.files.map((file) => {
-      const path = relative(job.directory, file.path);
-      if (path.startsWith("..") || isAbsolute(path))
+      const directory = resolve(job.directory);
+      const path = relative(directory, resolve(file.path));
+      if (!path || path === ".." || path.startsWith(`..${sep}`))
         throw new Error("A capture file is outside its folder.");
-      const stat = lstatSync(file.path);
+      // Validate every component before the rename. Migration must never
+      // carry a legacy record containing a symlinked file or parent folder.
+      let current = directory;
+      for (const component of path.split(sep)) {
+        current = join(current, component);
+        const componentStat = lstatSync(current);
+        if (componentStat.isSymbolicLink())
+          throw new Error("A capture file or folder is a symlink.");
+      }
+      const stat = lstatSync(resolve(file.path));
       if (stat.isSymbolicLink() || !stat.isFile())
         throw new Error("A capture file is not a regular file.");
       return { file, path };
