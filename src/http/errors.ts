@@ -1,0 +1,93 @@
+import { Cause, Predicate, Schema } from "effect";
+
+/** Headers sent with every API response. Static assets override the CSP and
+ * caching headers per file. */
+export const securityHeaders = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "Content-Security-Policy":
+    "default-src 'self'; img-src 'self' https: http: data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+} as const;
+
+export const json = (body: unknown, status = 200): Response =>
+  Response.json(body, { status, headers: securityHeaders });
+
+/** The request did not come from nixi on this Mac (loopback/origin check). */
+export class Forbidden extends Schema.TaggedError<Forbidden>()("Forbidden", {
+  message: Schema.String,
+}) {}
+
+/** Unknown route, job, or file. */
+export class NotFound extends Schema.TaggedError<NotFound>()("NotFound", {
+  message: Schema.String,
+}) {}
+
+/** Too many previews/cookie checks are already running. */
+export class TooManyRequests extends Schema.TaggedError<TooManyRequests>()(
+  "TooManyRequests",
+  { message: Schema.String },
+) {}
+
+/** A required local capability (yt-dlp, ffmpeg, ffprobe) is missing. */
+export class ServiceUnavailable extends Schema.TaggedError<ServiceUnavailable>()(
+  "ServiceUnavailable",
+  { message: Schema.String },
+) {}
+
+/** Malformed request data or a rejected operation. `message` is user-facing. */
+export class BadRequest extends Schema.TaggedError<BadRequest>()("BadRequest", {
+  message: Schema.String,
+}) {}
+
+/** Finder (`/usr/bin/open`) could not open or reveal a path. */
+export class FinderError extends Schema.TaggedError<FinderError>()(
+  "FinderError",
+  { message: Schema.String },
+) {}
+
+/** An in-flight preview or cookie check was cancelled because nixi is
+ * shutting down. */
+export class LookupCancelled extends Schema.TaggedError<LookupCancelled>()(
+  "LookupCancelled",
+  { message: Schema.String },
+) {}
+
+export const messageOf = (
+  cause: unknown,
+  fallback = "Something went wrong.",
+) => (cause instanceof Error ? cause.message : fallback);
+
+/** Wraps a thrown value from legacy synchronous code (queue, parsers, fs). */
+export const badRequest = (cause: unknown) =>
+  new BadRequest({ message: messageOf(cause) });
+
+/**
+ * The single error-to-status table for the HTTP API. Anything not listed is
+ * an operation error and maps to 400, which is what every thrown error mapped
+ * to before the Effect migration (validation, queue rules, tool failures,
+ * Finder failures, malformed URIs).
+ */
+const statusByTag: Readonly<Record<string, number>> = {
+  Forbidden: 403,
+  NotFound: 404,
+  TooManyRequests: 429,
+  ServiceUnavailable: 503,
+};
+
+export const statusOf = (error: unknown): number =>
+  Predicate.hasProperty(error, "_tag") &&
+  Predicate.isString(error._tag) &&
+  error._tag in statusByTag
+    ? statusByTag[error._tag]
+    : 400;
+
+export const errorResponse = (error: unknown): Response =>
+  json({ error: messageOf(error) }, statusOf(error));
+
+/** Maps any terminal cause (typed failure or defect) to a JSON response. */
+export const causeResponse = (cause: Cause.Cause<unknown>): Response =>
+  Cause.hasInterruptsOnly(cause)
+    ? json({ error: "The request was cancelled." }, 400)
+    : errorResponse(Cause.squash(cause));

@@ -11,6 +11,11 @@ All JSON errors have the form:
 { "error": "A user-facing explanation" }
 ```
 
+Every request runs as its own Effect fiber. Disconnecting (aborting the
+request) interrupts that fiber, which stops reading the body and terminates any
+yt-dlp process the request started. Errors are mapped to statuses in one table
+(see [Status codes](#status-codes)).
+
 The service never exposes browser cookie values. Media files are served only
 from the capture directory recorded for the owning job.
 
@@ -129,14 +134,19 @@ Asks Finder to reveal a captured file. macOS only.
 
 Body: `{ "url": string, ...options }`. Returns video metadata including
 title, uploader, site, thumbnail, duration, available heights, and playlist
-entry count. At most three previews/cookie checks run concurrently. The
-request timeout is 90 seconds and disconnecting the request cancels yt-dlp.
+entry count. At most three previews/cookie checks run concurrently; the limit
+is checked before the body is read and again when the lookup starts, and extra
+requests receive `429` rather than waiting. The request timeout is 90 seconds
+and disconnecting the request cancels yt-dlp. If nixi shuts down while a
+preview is running, the preview is cancelled with `400`.
 
 ### `POST /api/cookies/check`
 
 Body: `{ "cookiesBrowser": Browser }` (other options are accepted for
 compatibility). Returns `{ browser, ok, count, message, permissionRequired? }`.
-Only non-secret cookie-count metadata is returned.
+Only non-secret cookie-count metadata is returned. Tool failures are reported
+inside the `200` result (`ok: false`). If nixi shuts down during the check the
+result is `{ ok: false, message: "Cookie access check was cancelled." }`.
 
 ### `POST /api/cookies/permissions`
 
@@ -169,11 +179,19 @@ Removes stopped history records while preserving active and queued jobs. Returns
 | `200` | Successful read or mutation |
 | `201` | Jobs were created |
 | `304` | ETag still matches |
-| `400` | Invalid JSON, validation failure, or an operation error |
+| `400` | Invalid JSON, validation failure, malformed path, Finder failure, cancelled request, or an operation error |
 | `403` | Non-loopback or foreign-origin request |
-| `404` | Unknown job, file, route, or moved capture |
+| `404` | Unknown job (any method), file, route, or moved capture |
 | `429` | Preview/cookie concurrency limit |
-| `503` | Required media tools are unavailable |
+| `503` | Required media tools are unavailable, or nixi is shutting down |
+
+The mapping lives in `src/http/errors.ts` (`statusOf`): typed `Forbidden`,
+`NotFound`, `TooManyRequests` and `ServiceUnavailable` errors map to their
+statuses; every other failure, including unexpected exceptions, is `400` with
+its message.
+
+On shutdown, open event streams are closed, running previews and cookie checks
+are cancelled, downloads are drained, and later requests receive `503`.
 
 The API is intentionally local and is not an authentication boundary for a
 hostile process already running on the Mac.

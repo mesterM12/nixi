@@ -15,6 +15,7 @@ export default defineConfig({
         "src/folders.ts",
         "src/browser-cookies.ts",
         "src/app.ts",
+        "src/http/*.ts",
         "src/lib/library.ts",
         "src/lib/format.ts",
         "src/lib/identity.ts",

@@ -50,7 +50,8 @@ The internal extension package remains named `grabby` to update existing install
 | ------------------------ | --------------------------------------------------------------- |
 | `app/`                   | Next entry point, layout and visual styles                      |
 | `src/components/nixi/`   | Capture composer, collection, preferences and details           |
-| `src/app.ts`             | Local API, static export and media-file responses               |
+| `src/app.ts`             | `createApp`: Fetch/Hono handler, request guard, runtime and shutdown |
+| `src/http/`              | Effect HTTP routes, typed router, error-to-status table, Finder/media/lookup-limiter/SSE/static services |
 | `src/queue.ts`           | Queue ordering, deduplication, state and cancellation           |
 | `src/engine.ts`          | yt-dlp arguments, output parsing, process groups and Effect process boundary |
 | `src/media.ts`           | Codec checks, MP4 normalization and Original companions         |
