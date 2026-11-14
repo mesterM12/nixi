@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Effect, Exit } from "effect";
 import { Store } from "../../src/store";
 import { JobExecutor, Queue } from "../../src/queue";
@@ -65,10 +65,10 @@ afterEach(async () => {
   processes.length = 0;
   conversions.length = 0;
 });
-function setup() {
+function setup(options: { time?: { now: () => number } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "nixi-queue-"));
   const store = new Store(":memory:");
-  const q = new Queue(store, { executor });
+  const q = new Queue(store, { executor, ...options });
   q.updateSettings({ ...q.settings, downloadDir: dir, concurrency: 1 });
   cleanups.push(async () => {
     await q.shutdown();
@@ -78,6 +78,14 @@ function setup() {
   return q;
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+test("uses the injected clock for timestamps and folder names", () => {
+  let now = Date.parse("2026-11-10T12:00:00.000Z");
+  const q = setup({ time: { now: () => now } });
+  const job = q.add(["https://example.com/clock"], opts).jobs[0];
+  expect(job.createdAt).toBe("2026-11-10T12:00:00.000Z");
+  expect(basename(job.directory)).toBe("2026-11-10_001");
+  expect(q.revision).toBeGreaterThan(0);
+});
 test("file rejects symlinked capture directories and files", () => {
   const q = setup();
   const job = q.add(["https://example.com/safe"], opts).jobs[0];

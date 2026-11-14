@@ -133,9 +133,11 @@ const makeMemory = Effect.fnUntraced(function* (seed: {
 
 /**
  * Synchronous view of the `JobStore` in context, for imperative callers such
- * as `Queue` (once it accepts a `StorePort`). Every `JobStore` implementation
- * in this module is synchronous, so `Effect.runSync` is safe; failures are
- * thrown as `StoreError`. `close()` is a no-op: the layer scope owns lifetime.
+ * as `Queue` (once it accepts a `StorePort`). This is an intentional
+ * compatibility boundary: the operations must be synchronous Effects. A
+ * service implementation that performs asynchronous work is not supported by
+ * this adapter and fails when the returned method is called (via
+ * `Effect.runSync`). `close()` is a no-op: the layer scope owns lifetime.
  */
 export const storePort: Effect.Effect<StorePort, never, JobStore> =
   JobStore.useSync((service) => ({

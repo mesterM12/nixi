@@ -37,10 +37,21 @@ export const activeStatuses = new Set([
 const STOPPED =
   "nixi stopped before this download finished. Retry to resume any partial files.";
 
+export type QueueTime = {
+  /** Returns epoch milliseconds. This is intentionally synchronous because
+   * Queue's public API is synchronous (HTTP handlers call it directly). */
+  readonly now: () => number;
+};
+
+const systemTime: QueueTime = { now: () => Date.now() };
+
 export type QueueOptions = {
   /** Runs each job's tools. Defaults to `JobExecutor.layerLive`
    * (yt-dlp, ffprobe and ffmpeg), built in the queue's own scope. */
   readonly executor?: JobExecutorService;
+  /** Clock for persisted timestamps, ordering and throttling. Inject this in
+   * tests; production uses the system clock. */
+  readonly time?: QueueTime;
 };
 
 /** Runs a synchronous step as an Effect, keeping whatever it throws. */
@@ -133,8 +144,9 @@ export class Queue {
   private pumping = false;
   private repump = false;
   private closing: Promise<void> | undefined;
-  private enqueueOrder = Date.now();
+  private enqueueOrder = 0;
   private byId = new Map<string, Job>();
+  private readonly time: QueueTime;
   private activeKeys = new Map<string, string>();
   private pending: string[] = [];
   private listeners = new Set<() => void>();
@@ -143,7 +155,7 @@ export class Queue {
   private readonly slots: Semaphore.Semaphore;
   private readonly fibers: FiberSet.FiberSet<void, never>;
   private readonly executor: JobExecutorService;
-  revision = Date.now();
+  revision = 0;
   get subscriberCount() {
     return this.listeners.size;
   }
@@ -165,35 +177,45 @@ export class Queue {
     readonly store: StorePort,
     options: QueueOptions = {},
   ) {
-    this.settings = store.settings();
-    this.jobs = store.jobs();
-    this.byId = new Map(this.jobs.map((job) => [job.id, job]));
-    this.enqueueOrder = this.jobs.reduce(
-      (order, job) => Math.max(order, job.queuedAt || 0),
-      this.enqueueOrder,
-    );
-    for (const job of this.jobs) {
-      if (activeStatuses.has(job.status)) {
-        job.status = "failed";
-        job.error = STOPPED;
-        this.save(job);
-      }
-    }
-    this.indexPending();
-    this.slots = Semaphore.makeUnsafe(this.settings.concurrency);
-    // Scope finalizers run in reverse: job fibers stop before the executor's
-    // resources are released.
-    this.executor =
-      options.executor ??
-      Effect.runSync(
-        Layer.build(JobExecutor.layerLive).pipe(
-          Effect.map((context) => Context.get(context, JobExecutor)),
-          Scope.provide(this.scope),
-        ),
+    this.time = options.time ?? systemTime;
+    this.revision = this.time.now();
+    this.enqueueOrder = this.time.now();
+    try {
+      this.settings = store.settings();
+      this.jobs = store.jobs();
+      this.byId = new Map(this.jobs.map((job) => [job.id, job]));
+      this.enqueueOrder = this.jobs.reduce(
+        (order, job) => Math.max(order, job.queuedAt || 0),
+        this.enqueueOrder,
       );
-    this.fibers = Effect.runSync(
-      FiberSet.make<void, never>().pipe(Scope.provide(this.scope)),
-    );
+      for (const job of this.jobs) {
+        if (activeStatuses.has(job.status)) {
+          job.status = "failed";
+          job.error = STOPPED;
+          this.save(job);
+        }
+      }
+      this.indexPending();
+      this.slots = Semaphore.makeUnsafe(this.settings.concurrency);
+      // Scope finalizers run in reverse: job fibers stop before the executor's
+      // resources are released.
+      this.executor =
+        options.executor ??
+        Effect.runSync(
+          Layer.build(JobExecutor.layerLive).pipe(
+            Effect.map((context) => Context.get(context, JobExecutor)),
+            Scope.provide(this.scope),
+          ),
+        );
+      this.fibers = Effect.runSync(
+        FiberSet.make<void, never>().pipe(Scope.provide(this.scope)),
+      );
+    } catch (error) {
+      // A constructor cannot be returned to createApp for rollback. Close the
+      // scope here so a failure after executor acquisition cannot leak it.
+      Effect.runSync(Scope.close(this.scope, Exit.fail(error)));
+      throw error;
+    }
   }
   private indexPending() {
     this.pending = this.jobs
@@ -241,7 +263,7 @@ export class Queue {
     return job;
   }
   private save(job: Job) {
-    job.updatedAt = new Date().toISOString();
+    job.updatedAt = new Date(this.time.now()).toISOString();
     this.store.save(job);
     this.changed();
   }
@@ -258,7 +280,7 @@ export class Queue {
         continue;
       }
       const id = crypto.randomUUID();
-      const now = new Date().toISOString();
+      const now = new Date(this.time.now()).toISOString();
       const job: Job = {
         id,
         url,
@@ -269,7 +291,10 @@ export class Queue {
         thumbnail: null,
         status: "queued",
         options: { ...options },
-        directory: createCaptureDirectory(this.settings.downloadDir),
+        directory: createCaptureDirectory(
+          this.settings.downloadDir,
+          new Date(this.time.now()),
+        ),
         progress: 0,
         speed: null,
         eta: null,
@@ -557,9 +582,9 @@ export class Queue {
         job.speed = typeof p.speed === "number" && p.speed > 0 ? p.speed : null;
         job.eta = typeof p.eta === "number" && p.eta >= 0 ? p.eta : null;
         job.status = p.status === "finished" ? "processing" : "downloading";
-        if (Date.now() - (this.writes.get(job.id) || 0) > 1000) {
+        if (this.time.now() - (this.writes.get(job.id) || 0) > 1000) {
           this.save(job);
-          this.writes.set(job.id, Date.now());
+          this.writes.set(job.id, this.time.now());
         }
         return;
       }

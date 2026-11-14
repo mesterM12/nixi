@@ -310,6 +310,23 @@ describe("JobStore service", () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  test("storePort documents and enforces its synchronous compatibility boundary", async () => {
+    const asyncStore = Layer.succeed(
+      JobStore,
+      JobStore.of({
+        jobs: Effect.promise(async () => []),
+        save: () => Effect.promise(async () => undefined),
+        remove: () => Effect.promise(async () => undefined),
+        settings: Effect.promise(async () => defaultSettings()),
+        saveSettings: () => Effect.promise(async () => undefined),
+      }),
+    );
+    const port = await Effect.runPromise(
+      storePort.pipe(Effect.provide(asyncStore)),
+    );
+    expect(() => port.jobs()).toThrow();
+  });
+
   test("storePort exposes a JobStore layer to synchronous callers", async () => {
     const port = await Effect.runPromise(
       storePort.pipe(Effect.provide(JobStore.layerMemory())),
