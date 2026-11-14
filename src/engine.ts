@@ -18,6 +18,11 @@ import {
 export type { RunningProcess } from "./effect/services";
 
 export const META = "NIXI_META:";
+
+// nixi owns retries; yt-dlp gets one attempt per Effect retry. The outer
+// timeout is the total preview budget, not a per-attempt budget.
+const PREVIEW_ATTEMPT_TIMEOUT = "30 seconds";
+const PREVIEW_TOTAL_TIMEOUT = "90 seconds";
 export const PROGRESS = "NIXI_PROGRESS:";
 export const FILE = "NIXI_FILE:";
 
@@ -29,10 +34,12 @@ export function commonArgs(options: Options): string[] {
     "utf-8",
     "--socket-timeout",
     "30",
+    // Retry ownership stays in nixi (Effect/queue policies), so one yt-dlp
+    // invocation cannot multiply the outer retry budget.
     "--retries",
-    "3",
+    "0",
     "--extractor-retries",
-    "2",
+    "0",
   ];
   if (toolPaths.ffmpeg) args.push("--ffmpeg-location", toolPaths.ffmpeg);
   if (toolPaths.runtime)
@@ -300,7 +307,7 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(
             error instanceof Error ? error : new Error(String(error)),
         }).pipe(
           Effect.timeoutOrElse({
-            duration: "90 seconds",
+            duration: PREVIEW_ATTEMPT_TIMEOUT,
             orElse: () =>
               Effect.fail(
                 new ToolExecutionError({
@@ -356,7 +363,7 @@ export const inspectVideoEffect = (url: string, options: Options) =>
       while: isRetryableToolError,
     }),
     Effect.timeoutOrElse({
-      duration: "90 seconds",
+      duration: PREVIEW_TOTAL_TIMEOUT,
       orElse: () =>
         Effect.fail(
           new ToolExecutionError({

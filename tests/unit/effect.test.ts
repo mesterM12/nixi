@@ -1,6 +1,7 @@
 import { Cause, Effect, Result } from "effect";
 import { afterEach, expect, test, vi } from "vitest";
 import {
+  commonArgs,
   inspectVideoEffect,
   type RunningProcess,
 } from "../../src/engine";
@@ -31,6 +32,13 @@ function fakeLayer(factory: (attempt: number, onLine: (line: string) => void) =>
     attempts: () => attempt,
   };
 }
+
+test("yt-dlp retry flags are disabled because Effect owns retries", () => {
+  const args = commonArgs(options);
+  expect(args).toContain("--retries");
+  expect(args[args.indexOf("--retries") + 1]).toBe("0");
+  expect(args[args.indexOf("--extractor-retries") + 1]).toBe("0");
+});
 
 test("Effect services inject a process runner and release it after preview", async () => {
   const cancel = vi.fn();

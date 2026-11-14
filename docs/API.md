@@ -137,7 +137,10 @@ title, uploader, site, thumbnail, duration, available heights, and playlist
 entry count. At most three previews/cookie checks run concurrently; the limit
 is checked before the body is read and again when the lookup starts, and extra
 requests receive `429` rather than waiting. The request timeout is 90 seconds
-and disconnecting the request cancels yt-dlp. If nixi shuts down while a
+ total, including up to two Effect retries. nixi owns retrying: yt-dlp is invoked
+with `--retries 0 --extractor-retries 0`, each attempt is limited to 30 seconds,
+and only transient failures are retried; rate limits (429) and permanent failures
+are not. Disconnecting the request cancels yt-dlp. If nixi shuts down while a
 preview is running, the preview is cancelled with `400`.
 
 ### `POST /api/cookies/check`
