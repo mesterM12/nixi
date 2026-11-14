@@ -69,10 +69,8 @@ export const ProcessRunnerLive = (factory: ProcessFactory) =>
               executable,
               message: cause instanceof Error ? cause.message : String(cause),
               retryable:
-                !(cause instanceof Error &&
-                  /missing|not installed|permission|access|argument/i.test(
-                    cause.message,
-                  )),
+                cause instanceof Error &&
+                /EAGAIN|temporar|timeout|network/i.test(cause.message),
             }),
         }),
     }),
@@ -90,18 +88,20 @@ export const runProcessEffect = Effect.fn("runProcess")(
     onLine: (line: string) => void,
     timeout: Duration.Input = "90 seconds",
   ): Effect.fn.Return<ProcessResult, ToolSpawnError | ToolExecutionError, ProcessRunner> {
-    const running = yield* ProcessRunner.use((runner) =>
-      runner.run(executable, args, onLine, typeof timeout === "number" ? timeout : undefined),
-    );
     return yield* Effect.acquireUseRelease(
-      Effect.succeed(running),
+      // Start the process inside the acquire phase. If the fiber is interrupted
+      // before acquisition succeeds, the release phase is not needed and no
+      // detached child can escape without an owner.
+      ProcessRunner.use((runner) => runner.run(executable, args, onLine)),
       (process) =>
         Effect.tryPromise({
           try: () => process.done,
           catch: (cause) =>
             new ToolExecutionError({
               message: cause instanceof Error ? cause.message : String(cause),
-              retryable: true,
+              retryable:
+                cause instanceof Error &&
+                /EAGAIN|temporar|timeout|network/i.test(cause.message),
             }),
         }).pipe(
           Effect.timeoutOrElse({
@@ -119,19 +119,24 @@ export const runProcessEffect = Effect.fn("runProcess")(
               ? Effect.succeed(result)
               : Effect.fail(
                   new ToolExecutionError({
-                    message: result.stderr || `Process exited with code ${result.code}.`,
-                    retryable: /timed out|timeout|temporar|429|503|network/i.test(
-                      result.stderr,
-                    ),
+                    message:
+                      result.stderr || `Process exited with code ${result.code}.`,
+                    retryable:
+                      /timed out|timeout|temporar|503|network/i.test(
+                        result.stderr,
+                      ) && !/429|too many requests/i.test(result.stderr),
                   }),
                 ),
           ),
         ),
       (process) =>
-        Effect.promise(async () => {
-          process.cancel();
-          await process.done.catch(() => {});
-        }),
+        Effect.timeoutOption(
+          Effect.promise(async () => {
+            process.cancel();
+            await process.done.catch(() => {});
+          }),
+          "5 seconds",
+        ).pipe(Effect.ignore),
     );
   },
 );

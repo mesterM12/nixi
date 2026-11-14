@@ -59,7 +59,7 @@ test("Effect retry only repeats classified transient process failures", async ()
   const retryable = fakeLayer((attempt, onLine) => ({
     done:
       attempt < 3
-        ? Promise.resolve({ code: 1, stderr: "temporary network failure" })
+        ? Promise.resolve({ code: 1, stderr: "ERROR: temporary network failure\n" })
         : Promise.resolve({
             code: 0,
             stderr: "",

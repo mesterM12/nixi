@@ -10,6 +10,7 @@ import {
   ProcessRunner,
   ProcessRunnerLive,
   ToolExecutionError,
+  ToolSpawnError,
   isRetryableToolError,
   type RunningProcess,
 } from "./effect/services";
@@ -264,9 +265,17 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(
     options: Options,
   ): Effect.fn.Return<VideoInfo, Error | ToolExecutionError, ProcessRunner> {
     const lines: string[] = [];
+    if (!toolPaths.ytDlp)
+      return yield* new ToolSpawnError({
+        executable: "yt-dlp",
+        message:
+          "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.",
+        retryable: false,
+      });
+    const ytDlp = toolPaths.ytDlp;
     const running = yield* ProcessRunner.use((runner) =>
       runner.run(
-        toolPaths.ytDlp || "yt-dlp",
+        ytDlp,
         [
           ...commonArgs(options),
           "--no-playlist",
@@ -290,7 +299,16 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(
           catch: (error) =>
             error instanceof Error ? error : new Error(String(error)),
         }).pipe(
-          Effect.timeout("90 seconds"),
+          Effect.timeoutOrElse({
+            duration: "90 seconds",
+            orElse: () =>
+              Effect.fail(
+                new ToolExecutionError({
+                  message: "The video lookup timed out. Try again.",
+                  retryable: true,
+                }),
+              ),
+          }),
           Effect.flatMap((result) =>
             result.code === 0
               ? Effect.try({
@@ -308,18 +326,21 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(
                       result.stderr,
                       options.cookiesBrowser,
                     ),
-                    retryable: /timed out|timeout|temporar|429|503|network/i.test(
-                      result.stderr,
-                    ),
+                    retryable: /timed out|timeout|temporar|503|network|video response was too large/i.test(
+                      explainError(result.stderr, options.cookiesBrowser),
+                    ) && !/429|too many requests/i.test(result.stderr),
                   }),
                 ),
           ),
         ),
       (process) =>
-        Effect.promise(async () => {
-          process.cancel();
-          await process.done.catch(() => {});
-        }),
+        Effect.timeoutOption(
+          Effect.promise(async () => {
+            process.cancel();
+            await process.done.catch(() => {});
+          }),
+          "5 seconds",
+        ).pipe(Effect.ignore),
     );
   },
   Effect.withSpan("nixi.preview"),
@@ -328,8 +349,21 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(
 export const inspectVideoEffect = (url: string, options: Options) =>
   inspectVideoProgram(url, options).pipe(
     Effect.retry({
-      schedule: Schedule.recurs(2),
+      schedule: Schedule.exponential("250 millis").pipe(
+        Schedule.jittered,
+        Schedule.upTo({ times: 2 }),
+      ),
       while: isRetryableToolError,
+    }),
+    Effect.timeoutOrElse({
+      duration: "90 seconds",
+      orElse: () =>
+        Effect.fail(
+          new ToolExecutionError({
+            message: "The video lookup timed out. Try again.",
+            retryable: false,
+          }),
+        ),
     }),
   );
 
@@ -360,13 +394,20 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
         message: "Browser cookies are turned off.",
       };
 
-    const directory = yield* Effect.tryPromise({
-      try: () => mkdtemp(join(tmpdir(), "nixi-cookie-check-")),
-      catch: (error) =>
-        error instanceof Error ? error : new Error(String(error)),
-    });
+    const ytDlp = toolPaths.ytDlp;
+    if (!ytDlp)
+      return yield* new ToolSpawnError({
+        executable: "yt-dlp",
+        message:
+          "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.",
+        retryable: false,
+      });
     return yield* Effect.acquireUseRelease(
-      Effect.succeed(directory),
+      Effect.tryPromise({
+        try: () => mkdtemp(join(tmpdir(), "nixi-cookie-check-")),
+        catch: (error) =>
+          error instanceof Error ? error : new Error(String(error)),
+      }),
       (dir) =>
         Effect.gen(function* () {
           const path = join(dir, "check.json");
@@ -407,7 +448,7 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
           });
           const running = yield* ProcessRunner.use((runner) =>
             runner.run(
-              toolPaths.ytDlp || "yt-dlp",
+              ytDlp,
               args,
               (line) => {
                 const match = /Extracted (\d+) cookies/.exec(line);
@@ -425,10 +466,13 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
                   error instanceof Error ? error : new Error(String(error)),
               }),
             (process) =>
-              Effect.promise(async () => {
-                process.cancel();
-                await process.done.catch(() => {});
-              }),
+              Effect.timeoutOption(
+                Effect.promise(async () => {
+                  process.cancel();
+                  await process.done.catch(() => {});
+                }),
+                "5 seconds",
+              ).pipe(Effect.ignore),
           );
           if (result.code !== 0)
             return {
@@ -453,7 +497,7 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
                 : "The cookie store is readable but empty. Open your browser, sign in to the video site, then check again.",
           };
         }),
-      () =>
+      (directory) =>
         Effect.tryPromise({
           try: () => rm(directory, { recursive: true, force: true }),
           catch: (error) =>
