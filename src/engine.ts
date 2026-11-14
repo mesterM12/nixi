@@ -144,6 +144,10 @@ export function runTool(
   let killed = false;
   let closed = false;
   let hardKill: ReturnType<typeof setTimeout> | undefined;
+  let settle!: () => void;
+  const settled = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
   const cancel = () => {
     if (killed || closed) return;
     killed = true;
@@ -196,11 +200,13 @@ export function runTool(
       }
       child.once("error", (error) => {
         cleanup();
+        settle();
         reject(error);
       });
       child.once("close", (code) => {
         closed = true;
         cleanup();
+        settle();
         resolve({
           code: code ?? 1,
           stderr:
@@ -211,7 +217,7 @@ export function runTool(
       });
     },
   );
-  return { done, cancel };
+  return { done, settled, cancel };
 }
 export function explainError(stderr: string, browser?: Browser): string {
   const cookies = cookieError(stderr, browser);
@@ -344,7 +350,7 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(
         Effect.timeoutOption(
           Effect.promise(async () => {
             process.cancel();
-            await process.done.catch(() => {});
+            await (process.settled ?? process.done.then(() => undefined, () => undefined));
           }),
           "5 seconds",
         ).pipe(Effect.ignore),
@@ -476,7 +482,7 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
               Effect.timeoutOption(
                 Effect.promise(async () => {
                   process.cancel();
-                  await process.done.catch(() => {});
+                  await (process.settled ?? process.done.then(() => undefined, () => undefined));
                 }),
                 "5 seconds",
               ).pipe(Effect.ignore),

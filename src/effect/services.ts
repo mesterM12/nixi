@@ -7,6 +7,10 @@ export type ProcessResult = {
 
 export type RunningProcess = {
   readonly done: Promise<ProcessResult>;
+  /** Resolves only when the child has actually settled (including after an
+   * operation-level failure such as an output limit). Optional for test and
+   * legacy implementations. */
+  readonly settled?: Promise<void>;
   readonly cancel: () => void;
 };
 
@@ -133,7 +137,7 @@ export const runProcessEffect = Effect.fn("runProcess")(
         Effect.timeoutOption(
           Effect.promise(async () => {
             process.cancel();
-            await process.done.catch(() => {});
+            await (process.settled ?? process.done.then(() => undefined, () => undefined));
           }),
           "5 seconds",
         ).pipe(Effect.ignore),

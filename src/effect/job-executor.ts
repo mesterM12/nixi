@@ -67,7 +67,7 @@ export type JobExecutorService = JobExecutor["Service"];
 const stopProcess = (process: RunningProcess) =>
   Effect.promise(async () => {
     process.cancel();
-    await process.done.catch(() => {});
+    await (process.settled ?? process.done.then(() => undefined, () => undefined));
   });
 
 const makeJobExecutor = Effect.fnUntraced(function* (ytDlp: string | null) {
