@@ -1,0 +1,235 @@
+import { homedir } from "node:os";
+import { isAbsolute, resolve } from "node:path";
+import {
+  Effect,
+  Result,
+  Schema,
+  SchemaIssue,
+  SchemaTransformation,
+} from "effect";
+import { parseUrls, videoUrl } from "../lib/links";
+import {
+  browsers,
+  formats,
+  qualities,
+  type Options,
+  type Settings,
+} from "../types";
+
+/**
+ * Untrusted request data failed validation. `message` is the exact
+ * user-facing text the HTTP layer has always returned, so this error can be
+ * thrown from the synchronous compatibility wrappers without changing the
+ * public API. `field` names the first offending property when there is one.
+ */
+export class ValidationError extends Schema.TaggedError<ValidationError>()(
+  "ValidationError",
+  {
+    message: Schema.String,
+    field: Schema.optionalKey(Schema.String),
+  },
+) {}
+
+export const Format = Schema.Literals(formats);
+export const Quality = Schema.Literals(qualities);
+export const Browser = Schema.Literals(browsers);
+
+const notAbsolute = "The download folder must start with / or ~/.";
+
+/** A user-supplied download folder: non-blank, free of control characters,
+ * `~` expanded to the home directory, required to be absolute, then
+ * normalised with `path.resolve`. */
+export const DownloadDir = Schema.String.check(
+  Schema.makeFilter((value: string) => value.trim().length > 0, {
+    expected: "a non-blank folder",
+  }),
+  Schema.makeFilter((value: string) => !/[\x00-\x1f]/.test(value), {
+    expected: "a folder without control characters",
+  }),
+).pipe(
+  Schema.decodeTo(
+    Schema.String.check(
+      Schema.makeFilter((value: string) => isAbsolute(value), {
+        message: notAbsolute,
+      }),
+    ),
+    SchemaTransformation.transform({
+      decode: (value: string) => value.replace(/^~(?=\/|$)/, homedir()),
+      encode: (value: string) => value,
+    }),
+  ),
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transform({
+      decode: (value: string) => resolve(value),
+      encode: (value: string) => value,
+    }),
+  ),
+);
+
+export const Concurrency = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 4 }),
+);
+
+// Declaration order is the validation order: with the default
+// `errors: "first"`, the first failing field (in this order) is reported,
+// matching the historical hand-written checks.
+const optionFields = {
+  format: Schema.optional(Format),
+  quality: Schema.optional(Quality),
+  cookiesBrowser: Schema.optional(Browser),
+  playlist: Schema.optional(Schema.Boolean),
+  subtitles: Schema.optional(Schema.Boolean),
+} as const;
+
+/** Partial per-job download options. Unknown keys are stripped. */
+export const OptionsPatch = Schema.Struct(optionFields);
+export type OptionsPatch = typeof OptionsPatch.Type;
+
+/** Partial settings update: every option plus folder and concurrency. */
+export const SettingsPatch = Schema.Struct({
+  ...optionFields,
+  downloadDir: Schema.optional(DownloadDir),
+  concurrency: Schema.optional(Concurrency),
+});
+export type SettingsPatch = typeof SettingsPatch.Type;
+
+/** Envelope of `POST /api/jobs` and `POST /api/info`; link contents are
+ * validated by the shared `lib/links` parsers. */
+const LinkEnvelope = Schema.Struct({
+  urls: Schema.optional(Schema.Unknown),
+  url: Schema.optional(Schema.Unknown),
+});
+
+const fieldMessages: Record<string, string> = {
+  format: "Invalid format.",
+  quality: "Invalid quality.",
+  cookiesBrowser: "Invalid cookiesBrowser.",
+  playlist: "Invalid playlist.",
+  subtitles: "Invalid subtitles.",
+  downloadDir: "Choose an absolute download folder.",
+  concurrency: "Run between 1 and 4 downloads at once.",
+};
+
+const formatIssue = SchemaIssue.makeFormatterStandardSchemaV1();
+
+const toValidationError = (error: Schema.SchemaError): ValidationError => {
+  const [first] = formatIssue(error.issue).issues;
+  const segment = first?.path?.[0];
+  const key = typeof segment === "object" ? segment.key : segment;
+  const field = typeof key === "string" ? key : undefined;
+  if (!field || !(field in fieldMessages))
+    return new ValidationError({ message: "Invalid download options." });
+  const message =
+    field === "downloadDir" && first?.message === notAbsolute
+      ? notAbsolute
+      : fieldMessages[field];
+  return new ValidationError({ message, field });
+};
+
+const decodeOptionsPatch = Schema.decodeUnknownResult(OptionsPatch);
+const decodeSettingsPatch = Schema.decodeUnknownResult(SettingsPatch);
+const decodeLinkEnvelope = Schema.decodeUnknownResult(LinkEnvelope);
+
+const defined = <A extends object>(value: A): Partial<A> =>
+  Object.fromEntries(
+    Object.entries(value).filter(([, entry]) => entry !== undefined),
+  ) as Partial<A>;
+
+/** Builds exactly the five `Options` keys, so settings-only fields present on
+ * `defaults` never leak into saved per-job options. */
+const mergeOptions = (defaults: Options, patch: OptionsPatch): Options => {
+  const value = defined(patch);
+  return {
+    format: value.format ?? defaults.format,
+    quality: value.quality ?? defaults.quality,
+    cookiesBrowser: value.cookiesBrowser ?? defaults.cookiesBrowser,
+    playlist: value.playlist ?? defaults.playlist,
+    subtitles: value.subtitles ?? defaults.subtitles,
+  };
+};
+
+/** Pure, synchronous decoder used by both the Effect and legacy APIs. */
+export const optionsResult = (
+  value: unknown,
+  defaults: Options,
+): Result.Result<Options, ValidationError> =>
+  decodeOptionsPatch(value).pipe(
+    Result.mapError(toValidationError),
+    Result.map((patch) => mergeOptions(defaults, patch)),
+  );
+
+export const settingsResult = (
+  value: unknown,
+  defaults: Settings,
+): Result.Result<Settings, ValidationError> =>
+  decodeSettingsPatch(value).pipe(
+    Result.mapError(toValidationError),
+    Result.map((patch) => {
+      const { downloadDir, concurrency } = defined(patch);
+      return {
+        ...defaults,
+        ...mergeOptions(defaults, patch),
+        ...(downloadDir !== undefined && { downloadDir }),
+        ...(concurrency !== undefined && { concurrency }),
+      };
+    }),
+  );
+
+const linkError = (cause: unknown) =>
+  new ValidationError({
+    message: cause instanceof Error ? cause.message : String(cause),
+    field: "url",
+  });
+
+export const decodeOptions = Effect.fnUntraced(function* (
+  value: unknown,
+  defaults: Options,
+): Effect.fn.Return<Options, ValidationError> {
+  return yield* Effect.fromResult(optionsResult(value, defaults));
+});
+
+export const decodeSettings = Effect.fnUntraced(function* (
+  value: unknown,
+  defaults: Settings,
+): Effect.fn.Return<Settings, ValidationError> {
+  return yield* Effect.fromResult(settingsResult(value, defaults));
+});
+
+/** `POST /api/jobs`: options are validated before links, as before. */
+export const decodeJobRequest = Effect.fn("decodeJobRequest")(function* (
+  value: unknown,
+  defaults: Options,
+): Effect.fn.Return<
+  { readonly urls: string[]; readonly options: Options },
+  ValidationError
+> {
+  const options = yield* decodeOptions(value, defaults);
+  const envelope = yield* Effect.fromResult(
+    decodeLinkEnvelope(value).pipe(Result.mapError(toValidationError)),
+  );
+  const urls = yield* Effect.try({
+    try: () => parseUrls(envelope.urls ?? envelope.url),
+    catch: linkError,
+  });
+  return { urls, options };
+});
+
+/** `POST /api/info`: the link is validated before options, as before. */
+export const decodeInfoRequest = Effect.fn("decodeInfoRequest")(function* (
+  value: unknown,
+  defaults: Options,
+): Effect.fn.Return<
+  { readonly url: string; readonly options: Options },
+  ValidationError
+> {
+  const envelope = yield* Effect.fromResult(
+    decodeLinkEnvelope(value).pipe(Result.mapError(toValidationError)),
+  );
+  const url = yield* Effect.try({
+    try: () => videoUrl(envelope.url),
+    catch: linkError,
+  });
+  const options = yield* decodeOptions(value, defaults);
+  return { url, options };
+});

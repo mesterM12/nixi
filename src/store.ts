@@ -2,7 +2,29 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
 import { database, defaultDownloadDir } from "./config";
 import type { Job, Settings } from "./types";
-export class Store {
+
+/** Synchronous persistence contract implemented by `Store`. The Effect
+ * `JobStore` service (src/effect/job-store.ts) wraps any implementation. */
+export interface StorePort {
+  jobs(): Job[];
+  save(job: Job): void;
+  remove(id: string): void;
+  settings(): Settings;
+  saveSettings(value: Settings): void;
+  close(): void;
+}
+
+export const defaultSettings = (): Settings => ({
+  downloadDir: defaultDownloadDir,
+  concurrency: 2,
+  format: "video",
+  quality: "best",
+  playlist: false,
+  cookiesBrowser: "none",
+  subtitles: false,
+});
+
+export class Store implements StorePort {
   db: DatabaseSync;
   private upsert;
   private deleteJob;
@@ -38,22 +60,13 @@ export class Store {
   }
   settings(): Settings {
     const row = this.readSettings.get() as { data: string } | undefined;
-    return row
-      ? JSON.parse(row.data)
-      : {
-          downloadDir: defaultDownloadDir,
-          concurrency: 2,
-          format: "video",
-          quality: "best",
-          playlist: false,
-          cookiesBrowser: "none",
-          subtitles: false,
-        };
+    return row ? JSON.parse(row.data) : defaultSettings();
   }
   saveSettings(value: Settings) {
     this.writeSettings.run(JSON.stringify(value));
   }
+  /** Idempotent, so a scoped owner and a legacy caller may both close. */
   close() {
-    this.db.close();
+    if (this.db.isOpen) this.db.close();
   }
 }
