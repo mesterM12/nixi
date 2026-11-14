@@ -162,6 +162,7 @@ export function runTool(
   let killed = false;
   let closed = false;
   let hardKill: ReturnType<typeof setTimeout> | undefined;
+  let outputFailed = false;
   let settle!: () => void;
   const settled = new Promise<void>((resolve) => {
     settle = resolve;
@@ -206,14 +207,28 @@ export function runTool(
           buffer += chunk;
           const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() || "";
-          for (const line of lines) onLine(line);
+          try {
+            for (const line of lines) onLine(line);
+          } catch (error) {
+            outputFailed = true;
+            cancel();
+            reject(error);
+            return;
+          }
           if (buffer.length > 8_000_000) {
             cancel();
             reject(new Error("The video response was too large."));
           }
         });
         stream.on("end", () => {
-          if (buffer) onLine(buffer);
+          if (!buffer || outputFailed) return;
+          try {
+            onLine(buffer);
+          } catch (error) {
+            outputFailed = true;
+            cancel();
+            reject(error);
+          }
         });
       }
       child.once("error", (error) => {

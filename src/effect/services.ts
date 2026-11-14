@@ -156,17 +156,21 @@ export const runProcessEffect = Effect.fn("runProcess")(function* (
   ProcessRunner
 > {
   return yield* withProcess(
-    ProcessRunner.use((runner) => runner.run(executable, args, onLine)),
+    ProcessRunner.use((runner) =>
+      runner.run(executable, args, onLine, Duration.toMillis(timeout)),
+    ),
     (process) =>
       Effect.tryPromise({
         try: () => process.done,
         catch: (cause) =>
-          new ToolExecutionError({
-            message: cause instanceof Error ? cause.message : String(cause),
-            retryable:
-              cause instanceof Error &&
-              /EAGAIN|temporar|timeout|network/i.test(cause.message),
-          }),
+          cause instanceof ToolExecutionError
+            ? cause
+            : new ToolExecutionError({
+                message: cause instanceof Error ? cause.message : String(cause),
+                retryable:
+                  cause instanceof Error &&
+                  /EAGAIN|temporar|timeout|network/i.test(cause.message),
+              }),
       }).pipe(
         Effect.timeoutOrElse({
           duration: timeout,
