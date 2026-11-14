@@ -73,6 +73,21 @@ const statusByTag: Readonly<Record<string, number>> = {
   NotFound: 404,
   TooManyRequests: 429,
   ServiceUnavailable: 503,
+  // Typed application failures are safe to describe to the caller and retain
+  // the API's historical 400 status. Defects and unrecognized tags remain 500.
+  BadRequest: 400,
+  FinderError: 400,
+  LookupCancelled: 400,
+  ValidationError: 400,
+  ToolSpawnError: 400,
+  ToolExecutionError: 400,
+  MediaToolsMissingError: 400,
+  MediaProbeError: 400,
+  MediaNoVideoStreamError: 400,
+  MediaConversionError: 400,
+  MediaVerificationError: 400,
+  MediaFileError: 400,
+  MediaCancelledError: 400,
 };
 
 export const statusOf = (error: unknown): number =>
