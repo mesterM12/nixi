@@ -91,8 +91,16 @@ export const settlementOf = (process: RunningProcess): Promise<void> =>
     () => undefined,
   );
 
-/** Cancels a process and waits, at most `timeout`, for it to settle. The
- * process layer escalates to SIGKILL well within the default bound. */
+/**
+ * Cancels a process and waits, at most `timeout`, for it to settle.
+ *
+ * Cleanup is deliberately best effort: a broken ProcessRunner must not be
+ * able to hang an Effect finalizer forever, and a cleanup timeout must not
+ * replace the failure (or interruption) that caused the finalizer to run.
+ * Implementations should still provide a settlement promise that resolves
+ * after the child exits; the live runner escalates to SIGKILL after three
+ * seconds, within this function's five-second default bound.
+ */
 export const stopProcess = (
   process: RunningProcess,
   timeout: Duration.Input = "5 seconds",

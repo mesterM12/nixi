@@ -15,6 +15,7 @@ import {
   ProcessRunner,
   ProcessRunnerLive,
   runProcessEffect,
+  stopProcess,
   type RunningProcess,
 } from "../../src/effect/services";
 import {
@@ -50,6 +51,18 @@ const alive = (pid: number) => {
     return false;
   }
 };
+
+test("stopProcess bounds best-effort cleanup when settlement never resolves", async () => {
+  const cancel = vi.fn();
+  const process: RunningProcess = {
+    done: new Promise(() => {}),
+    settled: new Promise(() => {}),
+    cancel,
+  };
+
+  await Effect.runPromise(stopProcess(process, "20 millis"));
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
 
 test("runProcessEffect does not finish until a failed child has settled", async () => {
   const { process, release } = failingButAlive();
