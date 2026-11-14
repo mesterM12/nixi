@@ -9,7 +9,7 @@ import {
   ToolSpawnError,
   type ProcessResult,
 } from "../../src/effect/services";
-import { explainError, FILE } from "../../src/engine";
+import { explainError, FILE, META, PROGRESS } from "../../src/engine";
 import { MediaFiles, MediaTools } from "../../src/media";
 import {
   DownloadQueue,
@@ -437,6 +437,42 @@ test("the default executor runs yt-dlp through ProcessRunner and stops it on can
   expect(second.status).toBe("failed");
   expect(second.error).toBe(explainError("ERROR: HTTP Error 404", "none"));
   expect(spawned[1].cancel).not.toHaveBeenCalled();
+});
+
+test("queue child-process protocol decodes metadata and progress safely", async () => {
+  const { spawned, executor } = liveExecutor("/fake/yt-dlp");
+  const { queue, store } = setup(executor);
+  const job = queue.add(urls("protocol"), audio).jobs[0];
+  queue.start();
+  await tick();
+  spawned[0].onLine(
+    `${META}${JSON.stringify("A title")}\t${JSON.stringify("YouTube")}\t${JSON.stringify("https://example.com/thumb.jpg")}`,
+  );
+  spawned[0].onLine(
+    `${PROGRESS}${JSON.stringify({
+      status: "downloading",
+      total_bytes: 200,
+      downloaded_bytes: 50,
+      speed: 100,
+      eta: 2,
+    })}`,
+  );
+  expect(job.title).toBe("A title");
+  expect(job.site).toBe("YouTube");
+  expect(job.thumbnail).toBe("https://example.com/thumb.jpg");
+  expect(job.status).toBe("downloading");
+  expect(job.progress).toBe(25);
+  expect(job.speed).toBe(100);
+  expect(job.eta).toBe(2);
+
+  spawned[0].onLine(`${META}{"title":42}`);
+  spawned[0].onLine(`${PROGRESS}{"downloaded_bytes":"not-a-number"}`);
+  spawned[0].onLine(`${FILE}{"path":"/tmp/not-a-path"}`);
+  const persisted = store.jobs()[0];
+  expect(persisted.logs).toContain("Invalid META message");
+  expect(persisted.logs).toContain("Invalid PROGRESS message");
+  expect(persisted.logs).toContain("Invalid FILE message");
+  expect(job.status).toBe("downloading");
 });
 
 test("the default executor reports missing tools as job failures", async () => {

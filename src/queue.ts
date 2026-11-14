@@ -8,6 +8,7 @@ import {
   FiberSet,
   Layer,
   Scope,
+  Schema,
   Semaphore,
   type Fiber,
 } from "effect";
@@ -48,6 +49,63 @@ const attempt = <A>(evaluate: () => A) =>
 
 const messageOf = (error: unknown, fallback: string) =>
   error instanceof Error ? error.message : fallback;
+
+/** The JSON payloads emitted by yt-dlp on the queue's child-process protocol.
+ * Keep these schemas at the process boundary: output is external input even
+ * though it comes from a tool nixi started. */
+export const MetaMessage = Schema.Tuple([
+  Schema.NullOr(Schema.String),
+  Schema.NullOr(Schema.String),
+  Schema.NullOr(Schema.String),
+]);
+const ProgressNumber = Schema.NullOr(
+  Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+);
+export const ProgressMessage = Schema.Struct({
+  status: Schema.optional(Schema.Literals(["downloading", "finished"])),
+  total_bytes: Schema.optional(ProgressNumber),
+  total_bytes_estimate: Schema.optional(ProgressNumber),
+  downloaded_bytes: Schema.optional(ProgressNumber),
+  speed: Schema.optional(ProgressNumber),
+  eta: Schema.optional(ProgressNumber),
+});
+export const FileMessage = Schema.String;
+
+type MetaValue = typeof MetaMessage.Type;
+type ProgressValue = typeof ProgressMessage.Type;
+
+const decodeJson = <S extends Schema.ConstraintDecoder<unknown>>(
+  schema: S,
+  payload: string,
+): Effect.Effect<S["Type"], unknown> =>
+  Effect.try({
+    try: () => JSON.parse(payload) as unknown,
+    catch: () => new Error("Invalid JSON in child-process message."),
+  }).pipe(
+    Effect.flatMap((value) =>
+      Effect.fromResult(Schema.decodeUnknownResult(schema)(value)),
+    ),
+  );
+
+const decodeMeta = (payload: string): Effect.Effect<MetaValue, unknown> =>
+  Effect.gen(function* () {
+    const fields = payload.split("\t");
+    if (fields.length !== 3)
+      return yield* Effect.fail(
+        new Error("META message must contain title, site, and thumbnail."),
+      );
+    const values: unknown[] = [];
+    for (const field of fields)
+      values.push(
+        yield* decodeJson(
+          Schema.NullOr(Schema.String),
+          field === "NA" ? "null" : field,
+        ),
+      );
+    return yield* Effect.fromResult(
+      Schema.decodeUnknownResult(MetaMessage)(values),
+    );
+  });
 
 /**
  * Download queue.
@@ -465,12 +523,18 @@ export class Queue {
   }
   private line(job: Job, line: string) {
     if (job.status === "cancelled") return;
+    const protocol = line.startsWith(META)
+      ? ([META, "META"] as const)
+      : line.startsWith(PROGRESS)
+        ? ([PROGRESS, "PROGRESS"] as const)
+        : line.startsWith(FILE)
+          ? ([FILE, "FILE"] as const)
+          : undefined;
     try {
-      if (line.startsWith(META)) {
-        const [title, site, thumbnail] = line
-          .slice(META.length)
-          .split("\t")
-          .map((s) => (s === "NA" ? null : JSON.parse(s)));
+      if (protocol?.[1] === "META") {
+        const [title, site, thumbnail] = Effect.runSync(
+          decodeMeta(line.slice(META.length)),
+        );
         if (typeof title === "string") job.title = title;
         if (typeof site === "string") job.site = site;
         if (typeof thumbnail === "string" && /^https?:\/\//.test(thumbnail))
@@ -480,16 +544,18 @@ export class Queue {
         this.save(job);
         return;
       }
-      if (line.startsWith(PROGRESS)) {
-        const p = JSON.parse(line.slice(PROGRESS.length));
+      if (protocol?.[1] === "PROGRESS") {
+        const p: ProgressValue = Effect.runSync(
+          decodeJson(ProgressMessage, line.slice(PROGRESS.length)),
+        );
         const total = Number(p.total_bytes || p.total_bytes_estimate);
         const downloaded = Number(p.downloaded_bytes);
         job.progress =
           total > 0 && Number.isFinite(downloaded)
             ? Math.min(100, Math.max(0, (downloaded / total) * 100))
             : 0;
-        job.speed = Number.isFinite(p.speed) && p.speed > 0 ? p.speed : null;
-        job.eta = Number.isFinite(p.eta) && p.eta >= 0 ? p.eta : null;
+        job.speed = typeof p.speed === "number" && p.speed > 0 ? p.speed : null;
+        job.eta = typeof p.eta === "number" && p.eta >= 0 ? p.eta : null;
         job.status = p.status === "finished" ? "processing" : "downloading";
         if (Date.now() - (this.writes.get(job.id) || 0) > 1000) {
           this.save(job);
@@ -497,9 +563,10 @@ export class Queue {
         }
         return;
       }
-      if (line.startsWith(FILE)) {
-        const path = JSON.parse(line.slice(FILE.length));
-        if (typeof path !== "string") throw new Error("Invalid file path.");
+      if (protocol?.[1] === "FILE") {
+        const path: string = Effect.runSync(
+          decodeJson(FileMessage, line.slice(FILE.length)),
+        );
         this.validateFilePath(job, path);
         const stat = statSync(path);
         if (!job.files.some((f) => f.path === path))
@@ -508,11 +575,18 @@ export class Queue {
         return;
       }
     } catch (error) {
-      // Malformed progress output must not stop draining the child's streams.
-      job.logs =
-        `${job.logs}\n${error instanceof Error ? error.message : "Unable to read progress"}`.slice(
-          -16_000,
-        );
+      // Malformed child output must not stop draining its streams. Persist the
+      // diagnostic immediately so a crash or hung process cannot hide it.
+      if (protocol) {
+        const detail =
+          error instanceof Error ? error.message : "Unable to decode message.";
+        job.logs =
+          `${job.logs}\nInvalid ${protocol[1]} message: ${detail}`.slice(
+            -16_000,
+          );
+        this.save(job);
+        return;
+      }
     }
     if (line) job.logs = `${job.logs}\n${line}`.slice(-16_000);
   }
