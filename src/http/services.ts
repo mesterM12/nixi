@@ -98,7 +98,7 @@ export class Finder extends Context.Service<
                   child.kill("SIGTERM");
                 }
               }),
-          ).pipe(Effect.interruptible).pipe(Effect.asVoid);
+          ).pipe(Effect.asVoid);
 
         }),
     }),
