@@ -295,7 +295,8 @@ export class Queue {
         continue;
       }
       const id = crypto.randomUUID();
-      const now = new Date(this.time.now()).toISOString();
+      const timestamp = new Date(this.time.now());
+      const now = timestamp.toISOString();
       const job: Job = {
         id,
         url,
@@ -308,7 +309,7 @@ export class Queue {
         options: { ...options },
         directory: createCaptureDirectory(
           this.settings.downloadDir,
-          new Date(this.time.now()),
+          timestamp,
         ),
         progress: 0,
         speed: null,
@@ -324,7 +325,17 @@ export class Queue {
       this.byId.set(id, job);
       this.pending.push(id);
       this.activeKeys.set(key, id);
-      this.save(job);
+      try {
+        this.save(job);
+      } catch (error) {
+        // A failed first write must not leave an invisible, deduplicating job
+        // stranded in the queue.
+        this.jobs = this.jobs.filter((item) => item.id !== id);
+        this.byId.delete(id);
+        this.pending = this.pending.filter((item) => item !== id);
+        this.releaseKey(job);
+        throw error;
+      }
       added.push(job);
     }
     this.pump();
@@ -346,7 +357,12 @@ export class Queue {
     job.status = "cancelled";
     job.speed = null;
     job.eta = null;
-    this.save(job);
+    try {
+      this.save(job);
+    } catch (error) {
+      job.status = activeStatuses.has(job.status) ? job.status : "queued";
+      throw error;
+    }
     this.releaseKey(job);
     this.pending = this.pending.filter((pending) => pending !== id);
     // Interruption stops the job's process; its slot is released once the
@@ -371,7 +387,15 @@ export class Queue {
     this.pending = this.pending.filter((pending) => pending !== id);
     this.pending.push(id);
     this.activeKeys.set(optionsKey(job.url, job.options), id);
-    this.save(job);
+    try {
+      this.save(job);
+    } catch (error) {
+      job.status = "failed";
+      job.error = null;
+      this.pending = this.pending.filter((pending) => pending !== id);
+      this.activeKeys.delete(optionsKey(job.url, job.options));
+      throw error;
+    }
     this.pump();
     return job;
   }
@@ -456,7 +480,16 @@ export class Queue {
         }
         job.status = "extracting";
         job.error = null;
-        this.save(job);
+        try {
+          this.save(job);
+        } catch (error) {
+          job.status = "failed";
+          job.error = messageOf(error, "Unable to save queued job.");
+          this.releaseKey(job);
+          this.saveFromOutput(job);
+          yield* this.slots.release(1);
+          continue;
+        }
         yield* FiberSet.run(this.fibers, this.lifecycle(job));
       }
     },
@@ -515,12 +548,16 @@ export class Queue {
               converted.filePath &&
               converted.filePath !== file.path &&
               !job.files.some((f) => f.path === converted.filePath)
-            )
+            ) {
+              // Conversion tools are external processes: never trust their
+              // reported output path, even when the source was contained.
+              this.validateFilePath(job, converted.filePath);
               job.files.push({
                 path: converted.filePath,
                 name: basename(converted.filePath),
                 size: statSync(converted.filePath).size,
               });
+            }
             job.files[index].size = statSync(file.path).size;
           });
         }
@@ -557,7 +594,9 @@ export class Queue {
     }
     job.speed = null;
     job.eta = null;
-    this.save(job);
+    // Settlement must never prevent slot release or bookkeeping cleanup.
+    // Output failures are retained in memory and retried by later saves.
+    this.saveFromOutput(job);
     if (this.running.get(job.id) === fiber) this.running.delete(job.id);
     this.releaseKey(job);
     this.writes.delete(job.id);
