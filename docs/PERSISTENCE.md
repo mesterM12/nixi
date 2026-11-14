@@ -1,24 +1,26 @@
 # Persistence
 
 Nixi stores download jobs and settings in SQLite. The database uses WAL mode for
-safe concurrent readers and a short busy timeout for transient contention.
+safe concurrent readers, `synchronous=FULL` durability, and a short busy timeout
+for transient contention. A successful write is acknowledged after SQLite has
+committed it with the filesystem's fsync guarantees.
 
 ## Data safety
 
 The database file and WAL/SHM sidecars are created with private (`0600`)
 permissions. Persisted JSON is decoded through the Effect schemas before it is
-returned to the queue. Invalid or truncated job rows are skipped (and their
-IDs are logged); they remain in SQLite for inspection rather than being
-discarded. Invalid settings fall back to the built-in defaults and are replaced
-when settings are next saved.
+returned to the queue. Invalid or truncated job rows are skipped (and their IDs
+are logged); they remain in SQLite for inspection rather than being discarded.
+Invalid settings fall back to the built-in defaults and are replaced when
+settings are next saved.
 
-## Lifecycle
+## Lifecycle and migration recovery
 
 `Store.close()` is idempotent. `JobStore.layerSqlite` owns a store through the
 Effect scope that built it and closes it on normal completion, failure, or
-interruption. `JobStore.fromStore` deliberately does not close its input,
-which preserves compatibility for callers that own a legacy `Store` instance.
+interruption. `JobStore.fromStore` deliberately does not close its input.
 
-Constructor failures close the partially opened SQLite connection before the
-error is returned. Applications should still treat an `open` failure as a
-startup error and avoid using the service.
+Capture-folder migration writes a private intent marker before renaming and
+removes it only after the database row is saved. If the process crashes after
+the rename, the marker is replayed idempotently on restart. Constructor failures
+close the partially opened SQLite connection before the error is returned.

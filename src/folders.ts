@@ -5,6 +5,12 @@ import {
   lstatSync,
   renameSync,
   rmdirSync,
+  writeFileSync,
+  readFileSync,
+  unlinkSync,
+  openSync,
+  fsyncSync,
+  closeSync,
 } from "node:fs";
 import type { Job } from "./types";
 import { join, basename, dirname, relative, sep, resolve } from "node:path";
@@ -39,11 +45,28 @@ export function createCaptureDirectory(
 }
 
 // Only migrate Nixi's former UUID-named capture folders. Run while the queue is stopped.
+// A small intent file makes the rename/save window recoverable after a process crash.
 export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
   const changes: { id: string; from: string; to: string }[] = [];
   for (const job of [...jobs].sort((a, b) =>
     a.createdAt.localeCompare(b.createdAt),
   )) {
+    const marker = join(dirname(job.directory), `.nixi-migration-${job.id}.json`);
+    if (existsSync(marker)) {
+      try {
+        const intent = JSON.parse(readFileSync(marker, "utf8")) as { from: string; to: string; job: Job };
+        if (intent.from === job.directory && intent.job.id === job.id && existsSync(intent.to)) {
+          save(intent.job);
+          Object.assign(job, intent.job);
+          unlinkSync(marker);
+          changes.push({ id: job.id, from: intent.from, to: intent.to });
+          continue;
+        }
+        if (!existsSync(intent.from) && !existsSync(intent.to)) throw new Error("Capture migration is missing both source and destination.");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
     if (
       basename(job.directory) !== job.id ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(job.id) ||
@@ -84,6 +107,14 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
         path: join(target, path),
       })),
     };
+    const intent = { from, to: target, job: updated };
+    writeFileSync(marker, JSON.stringify(intent), { mode: 0o600 });
+    const markerFd = openSync(marker, "r");
+    try {
+      fsyncSync(markerFd);
+    } finally {
+      closeSync(markerFd);
+    }
     try {
       renameSync(from, target);
     } catch (error) {
@@ -94,8 +125,10 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
       save(updated);
     } catch (error) {
       renameSync(target, from);
+      unlinkSync(marker);
       throw error;
     }
+    unlinkSync(marker);
     // Keep any in-memory queue references in sync with the persisted record.
     Object.assign(job, updated);
     changes.push({ id: job.id, from, to: target });
