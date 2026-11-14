@@ -48,7 +48,7 @@ export class Finder extends Context.Service<
     Finder,
     Finder.of({
       open: (path, options) =>
-        Effect.callback<void, FinderError>((resume) => {
+        Effect.callback<void, FinderError>((resume, signal) => {
           if (process.platform !== "darwin") {
             resume(
               Effect.fail(
@@ -64,11 +64,18 @@ export class Finder extends Context.Service<
             options?.reveal ? ["-R", path] : [path],
             { stdio: "ignore" },
           );
+          let settled = false;
+          const finish = (result: Effect.Effect<void, FinderError>) => {
+            if (!settled) {
+              settled = true;
+              resume(result);
+            }
+          };
           child.once("error", (error) =>
-            resume(Effect.fail(new FinderError({ message: messageOf(error) }))),
+            finish(Effect.fail(new FinderError({ message: messageOf(error) }))),
           );
           child.once("close", (code) =>
-            resume(
+            finish(
               code === 0
                 ? Effect.void
                 : Effect.fail(
@@ -78,6 +85,21 @@ export class Finder extends Context.Service<
                   ),
             ),
           );
+
+          // Effect.async runs this finalizer when the fiber is interrupted. Kill
+          // first, then await close so the OS child cannot outlive the effect.
+          return Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                if (child.exitCode !== null || child.signalCode !== null) {
+                  resolve();
+                } else {
+                  child.once("close", () => resolve());
+                  child.kill("SIGTERM");
+                }
+              }),
+          ).pipe(Effect.interruptible).pipe(Effect.asVoid);
+
         }),
     }),
   );
