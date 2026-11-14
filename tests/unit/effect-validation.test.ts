@@ -7,6 +7,8 @@ import {
   decodeOptions,
   decodeSettings,
   DownloadDir,
+  DownloadFile,
+  PersistedJob,
   SettingsPatch,
   ValidationError,
 } from "../../src/effect/validation";
@@ -118,6 +120,84 @@ describe("Schema validation keeps the legacy contract", () => {
       "quality",
       "subtitles",
     ]);
+  });
+});
+
+describe("persisted semantic schemas", () => {
+  const persisted = {
+    id: "job-1",
+    url: "https://example.com/video?id=1",
+    title: "A video",
+    site: "example.com",
+    thumbnail: "https://cdn.example.com/thumb.jpg",
+    status: "completed" as const,
+    options: {
+      format: "video" as const,
+      quality: "best" as const,
+      playlist: false,
+      cookiesBrowser: "none" as const,
+      subtitles: false,
+    },
+    directory: "/tmp/job-1",
+    progress: 100,
+    speed: 0,
+    eta: null,
+    files: [{ path: "/somewhere/clip.mp4", name: "clip.mp4", size: 12 }],
+    error: null,
+    logs: "",
+    createdAt: "2026-01-02T03:04:05.000Z",
+    updatedAt: "2026-01-02T03:04:05+00:00",
+  };
+
+  test("accepts valid HTTP(S) metadata and finite ranges", () => {
+    expect(Schema.decodeUnknownSync(PersistedJob)(persisted)).toEqual(
+      persisted,
+    );
+    expect(
+      Schema.decodeUnknownSync(DownloadFile)({
+        path: "/outside/clip.mp4",
+        name: "clip (1).mp4",
+        size: 0,
+      }),
+    ).toEqual({ path: "/outside/clip.mp4", name: "clip (1).mp4", size: 0 });
+  });
+
+  test.each([
+    ["url", "ftp://example.com/video"],
+    ["url", "https://user:password@example.com/video"],
+    ["thumbnail", "javascript:alert(1)"],
+    ["thumbnail", "not a URL"],
+    ["createdAt", "2026-02-30T03:04:05.000Z"],
+    ["updatedAt", "2026-01-02"],
+    ["progress", -1],
+    ["progress", 101],
+    ["progress", Number.NaN],
+    ["progress", Number.POSITIVE_INFINITY],
+    ["speed", -1],
+    ["speed", Number.POSITIVE_INFINITY],
+    ["eta", -1],
+  ])("rejects invalid persisted %s values", (field, value) => {
+    expect(() =>
+      Schema.decodeUnknownSync(PersistedJob)({ ...persisted, [field]: value }),
+    ).toThrow();
+  });
+
+  test.each([
+    "",
+    ".",
+    "..",
+    "../clip.mp4",
+    "sub/clip.mp4",
+    "sub\\clip.mp4",
+    "clip\u0000.mp4",
+  ])("rejects unsafe DownloadFile name %j", (name) => {
+    expect(() =>
+      Schema.decodeUnknownSync(DownloadFile)({
+        path: "/tmp/clip.mp4",
+        name,
+        size: 1,
+      }),
+    ).toThrow();
   });
 });
 

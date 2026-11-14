@@ -43,6 +43,70 @@ const AbsolutePath = Schema.String.check(
   ),
 );
 
+/** Values crossing the SQLite JSON persistence boundary need more than
+ * primitive type checks: malformed URLs and dates are not useful history,
+ * and non-finite progress values can poison queue/UI calculations. */
+const HttpUrl = Schema.String.check(
+  Schema.makeFilter(
+    (value: string) => {
+      try {
+        const url = new URL(value);
+        return (
+          (url.protocol === "http:" || url.protocol === "https:") &&
+          url.hostname.length > 0 &&
+          !url.username &&
+          !url.password
+        );
+      } catch {
+        return false;
+      }
+    },
+    { expected: "an HTTP(S) URL" },
+  ),
+);
+
+const IsoTimestamp = Schema.String.check(
+  Schema.makeFilter(
+    (value: string) => {
+      const match =
+        /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):(?:[0-5]\d):(?:[0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
+          value,
+        );
+      if (!match || !Number.isFinite(Date.parse(value))) return false;
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+      const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+      return day >= 1 && day <= (days[month - 1] ?? 0);
+    },
+    { expected: "an ISO timestamp" },
+  ),
+);
+
+const Progress = Schema.Number.check(
+  Schema.makeFilter(Number.isFinite, { expected: "a finite progress value" }),
+  Schema.isBetween({ minimum: 0, maximum: 100 }),
+);
+
+const NonNegativeFinite = Schema.Number.check(
+  Schema.makeFilter(Number.isFinite, { expected: "a finite number" }),
+  Schema.isGreaterThanOrEqualTo(0),
+);
+
+/** A display name is a single filename, not a path. Path containment for the
+ * corresponding `path` remains a separate check when a file is opened. */
+const SafeFileName = Schema.String.check(
+  Schema.makeFilter(
+    (value: string) =>
+      value.length > 0 &&
+      value !== "." &&
+      value !== ".." &&
+      !/[\x00-\x1f\x7f\\/]/.test(value),
+    { expected: "a safe file name" },
+  ),
+);
+
 /** Schemas for values crossing the SQLite JSON persistence boundary. They
  * enforce the invariants the queue relies on: a stored concurrency of 0
  * would stall every download, and relative folders would resolve against
@@ -61,8 +125,8 @@ export const PersistedSettings = Schema.Struct({
 });
 export const DownloadFile = Schema.Struct({
   path: AbsolutePath,
-  name: Schema.String,
-  size: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
+  name: SafeFileName,
+  size: NonNegativeFinite,
 });
 export const JobStatus = Schema.Literals([
   "queued",
@@ -79,22 +143,22 @@ export const PersistedJob = Schema.Struct({
       expected: "a non-empty id",
     }),
   ),
-  url: Schema.String,
+  url: HttpUrl,
   title: Schema.String,
   site: Schema.String,
-  thumbnail: Schema.NullOr(Schema.String),
+  thumbnail: Schema.NullOr(HttpUrl),
   status: JobStatus,
   options: PersistedOptions,
   directory: AbsolutePath,
-  progress: Schema.Number,
-  speed: Schema.NullOr(Schema.Number),
-  eta: Schema.NullOr(Schema.Number),
+  progress: Progress,
+  speed: Schema.NullOr(NonNegativeFinite),
+  eta: Schema.NullOr(NonNegativeFinite),
   files: Schema.Array(DownloadFile),
   error: Schema.NullOr(Schema.String),
   logs: Schema.String,
   queuedAt: Schema.optional(Schema.Number),
-  createdAt: Schema.String,
-  updatedAt: Schema.String,
+  createdAt: IsoTimestamp,
+  updatedAt: IsoTimestamp,
 });
 
 /** Persisted JSON text decoded and validated in one step. */
