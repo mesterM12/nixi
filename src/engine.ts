@@ -1,4 +1,4 @@
-import { Effect, Schedule } from "effect";
+import { Effect, Schedule, Schema } from "effect";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -265,15 +265,44 @@ export function explainError(stderr: string, browser?: Browser): string {
       " Try choosing your signed-in browser under Cookies, then retry.";
   return message.slice(0, 2000);
 }
-export function parseInfo(output: string): VideoInfo {
+/** The subset of yt-dlp's `--dump-single-json` response used by previews.
+ * Unknown fields are intentionally ignored, but fields we read are checked so
+ * an extractor response cannot silently become a malformed `VideoInfo`. */
+const PreviewFormat = Schema.Struct({
+  height: Schema.optional(Schema.NullOr(Schema.Number)),
+});
+const PreviewEntry = Schema.Struct({
+  title: Schema.optional(Schema.NullOr(Schema.String)),
+  uploader: Schema.optional(Schema.NullOr(Schema.String)),
+  extractor_key: Schema.optional(Schema.NullOr(Schema.String)),
+  extractor: Schema.optional(Schema.NullOr(Schema.String)),
+  thumbnail: Schema.optional(Schema.NullOr(Schema.String)),
+  duration: Schema.optional(Schema.NullOr(Schema.Number)),
+  formats: Schema.optional(Schema.Array(PreviewFormat)),
+});
+export const PreviewMetadata = Schema.Struct({
+  title: Schema.optional(Schema.NullOr(Schema.String)),
+  uploader: Schema.optional(Schema.NullOr(Schema.String)),
+  extractor_key: Schema.optional(Schema.NullOr(Schema.String)),
+  extractor: Schema.optional(Schema.NullOr(Schema.String)),
+  thumbnail: Schema.optional(Schema.NullOr(Schema.String)),
+  duration: Schema.optional(Schema.NullOr(Schema.Number)),
+  formats: Schema.optional(Schema.Array(PreviewFormat)),
+  entries: Schema.optional(
+    Schema.NullOr(Schema.Array(Schema.NullOr(PreviewEntry))),
+  ),
+  playlist_count: Schema.optional(Schema.NullOr(Schema.Number)),
+  n_entries: Schema.optional(Schema.NullOr(Schema.Number)),
+});
+export const PreviewMetadataJson = Schema.fromJsonString(PreviewMetadata);
+type PreviewMetadataValue = Schema.Schema.Type<typeof PreviewMetadata>;
+type PreviewEntryValue = Schema.Schema.Type<typeof PreviewEntry>;
+
+const previewInfo = (info: PreviewMetadataValue): VideoInfo => {
   // -J may return a multi-video post even when --no-playlist was requested.
-  const info = JSON.parse(
-    output
-      .trim()
-      .split("\n")
-      .find((line) => line.startsWith("{")) || "{}",
-  );
-  const entry = info.entries?.find((item: unknown) => Boolean(item)) || info;
+  const entry: PreviewEntryValue =
+    info.entries?.find((item): item is PreviewEntryValue => Boolean(item)) ||
+    info;
   return {
     title: info.title || entry.title || "Untitled video",
     uploader: info.uploader || entry.uploader || null,
@@ -284,14 +313,25 @@ export function parseInfo(output: string): VideoInfo {
     heights: [
       ...new Set<number>(
         (entry.formats || [])
-          .map((f: { height?: number }) => f.height)
-          .filter((h: unknown) => typeof h === "number" && h > 0),
+          .map((f) => f.height)
+          .filter((h): h is number => typeof h === "number" && h > 0),
       ),
     ].sort((a, b) => b - a),
     entries: Array.isArray(info.entries)
       ? info.playlist_count || info.n_entries || info.entries.length
       : null,
   };
+};
+
+/** Synchronous compatibility helper. Preview processes use the Effect decoder
+ * below so malformed external data becomes a typed tool failure. */
+export function parseInfo(output: string): VideoInfo {
+  const line = output
+    .trim()
+    .split("\n")
+    .find((value) => value.startsWith("{"));
+  if (!line) throw new Error("No video information was returned.");
+  return previewInfo(Schema.decodeUnknownSync(PreviewMetadataJson)(line));
 }
 /**
  * Effect-native preview program. It requires ProcessRunner so tests can supply
@@ -349,14 +389,24 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(function* (
         }),
         Effect.flatMap((result) =>
           result.code === 0
-            ? Effect.try({
-                try: () => {
-                  if (!lines.length)
-                    throw new Error("No video information was returned.");
-                  return parseInfo(lines.join("\n"));
-                },
-                catch: (error) =>
-                  error instanceof Error ? error : new Error(String(error)),
+            ? Effect.gen(function* () {
+                if (!lines.length)
+                  return yield* new ToolExecutionError({
+                    message: "No video information was returned.",
+                    retryable: false,
+                  });
+                const metadata = yield* Schema.decodeUnknownEffect(
+                  PreviewMetadataJson,
+                )(lines.join("\n")).pipe(
+                  Effect.mapError(
+                    () =>
+                      new ToolExecutionError({
+                        message: "yt-dlp returned invalid video information.",
+                        retryable: false,
+                      }),
+                  ),
+                );
+                return previewInfo(metadata);
               })
             : Effect.fail(
                 new ToolExecutionError({
