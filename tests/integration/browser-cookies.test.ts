@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { setTimeout as sleep } from "node:timers/promises";
+import { waitFor } from "../fixtures/wait";
 import { createApp } from "../../src/app";
 import { Store } from "../../src/store";
 import { subprocessEnv, toolPaths } from "../../src/config";
@@ -66,16 +66,12 @@ test("real Zen and Safari cookie readers authenticate previews and downloads, wi
       body: JSON.stringify(body),
     });
   async function wait(id: string) {
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const job = app.queue.get(id);
-      if (
-        ["failed", "completed"].includes(job.status) &&
-        app.queue.active === 0
-      )
-        return job;
-      await sleep(50);
-    }
-    throw new Error("Cookie fixture timed out");
+    return waitFor(
+      () => app.queue.get(id),
+      (job) =>
+        ["failed", "completed"].includes(job.status) && app.queue.active === 0,
+      { message: "Cookie fixture timed out" },
+    );
   }
   try {
     expect(

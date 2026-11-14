@@ -5,7 +5,7 @@ const spawnCommand = (
   args: string[],
   options: Parameters<typeof spawnSync>[2],
 ) => spawnSync(args[0], args.slice(1), options);
-import { setTimeout as sleep } from "node:timers/promises";
+import { waitFor } from "../fixtures/wait";
 import { test, expect } from "vitest";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -84,18 +84,14 @@ test.skipIf(!toolPaths.ytDlp || !toolPaths.ffmpeg || !toolPaths.ffprobe)(
         headers: { Origin: base, "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
-    const wait = async (id: string) => {
-      for (let i = 0; i < 160; i++) {
-        const job = app.queue.get(id);
-        if (
+    const wait = (id: string) =>
+      waitFor(
+        () => app.queue.get(id),
+        (job) =>
           ["completed", "failed", "cancelled"].includes(job.status) &&
-          app.queue.active === 0
-        )
-          return job;
-        await sleep(100);
-      }
-      throw new Error("Fixture download timed out");
-    };
+          app.queue.active === 0,
+        { message: "Fixture download timed out" },
+      );
     try {
       const preview = await request("/api/info", "POST", {
         url: source + "/one.mp4",
@@ -200,7 +196,12 @@ test.skipIf(!toolPaths.ytDlp || !toolPaths.ffmpeg || !toolPaths.ffprobe)(
         url: source + "/slow.mp4",
       });
       const slowJob = (await slow.json()).jobs[0] as Job;
-      await sleep(500);
+      await waitFor(
+        () => app.queue.get(slowJob.id),
+        (job) =>
+          ["extracting", "downloading", "processing"].includes(job.status),
+        { message: "Slow fixture never started" },
+      );
       expect(
         (await request(`/api/jobs/${slowJob.id}/cancel`, "POST")).status,
       ).toBe(200);

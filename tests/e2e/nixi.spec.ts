@@ -74,7 +74,7 @@ test("single workspace is accessible, pure black, responsive and quiet while idl
   page.on("request", (request) => {
     if (request.url().includes("/api/library")) requests++;
   });
-  await page.waitForTimeout(2400);
+  await expect(page.getByLabel("Loading downloads")).toHaveCount(0);
   expect(requests).toBeLessThanOrEqual(1);
   expect(errors).toEqual([]);
   await page.screenshot({
@@ -112,7 +112,10 @@ test("all five decks update logo and favicon and persist across reloads", async 
     await page.keyboard.press("Escape");
     await page.reload();
     await expect(page.locator("html")).toHaveAttribute("data-deck", theme);
-    await page.waitForTimeout(300);
+    await expect(page.locator("#brand-icon")).toHaveAttribute(
+      "src",
+      `/icon-${theme}.svg`,
+    );
     await page.screenshot({
       path: `test-results/nixi-${theme}-${test.info().project.name}.png`,
       fullPage: true,
@@ -139,7 +142,7 @@ test("all five decks update logo and favicon and persist across reloads", async 
       .evaluate((el) => getComputedStyle(el).backgroundColor),
   ).toBe("rgb(242, 244, 241)");
   await page.keyboard.press("Escape");
-  await page.waitForTimeout(300);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.screenshot({
     path: `test-results/nixi-daylight-${test.info().project.name}.png`,
     fullPage: true,
