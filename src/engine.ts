@@ -1,4 +1,4 @@
-import { Effect, Schedule, Schema } from "effect";
+import { Context, Effect, Schedule, Schema } from "effect";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +24,19 @@ export const META = "NIXI_META:";
 // outer timeout is the total preview budget, not a per-attempt budget.
 const PREVIEW_ATTEMPT_TIMEOUT = "30 seconds";
 const PREVIEW_TOTAL_TIMEOUT = "90 seconds";
+
+/** Retry policy for preview lookups. Kept in the Effect environment so tests
+ * can use a finite, non-jittered schedule with TestClock. */
+export const PreviewRetryPolicy = Context.Reference<
+  Schedule.Schedule<unknown, Error | ToolExecutionError>
+>("nixi/engine/PreviewRetryPolicy", {
+  defaultValue: () =>
+    Schedule.exponential("250 millis").pipe(
+      Schedule.jittered,
+      Schedule.upTo({ times: 2 }),
+    ),
+});
+
 export const PROGRESS = "NIXI_PROGRESS:";
 export const FILE = "NIXI_FILE:";
 
@@ -441,14 +454,11 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(function* (
 }, Effect.withSpan("nixi.preview"));
 
 export const inspectVideoEffect = (url: string, options: Options) =>
-  inspectVideoProgram(url, options).pipe(
-    Effect.retry({
-      schedule: Schedule.exponential("250 millis").pipe(
-        Schedule.jittered,
-        Schedule.upTo({ times: 2 }),
-      ),
-      while: isRetryableToolError,
-    }),
+  Effect.flatMap(PreviewRetryPolicy, (schedule) =>
+    inspectVideoProgram(url, options).pipe(
+      Effect.retry({ schedule, while: isRetryableToolError }),
+    ),
+  ).pipe(
     Effect.timeoutOrElse({
       duration: PREVIEW_TOTAL_TIMEOUT,
       orElse: () =>
