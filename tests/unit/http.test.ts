@@ -46,10 +46,10 @@ test("statusOf is the single error-to-status table", () => {
     new LookupCancelled({ message: "x" }),
     new ValidationError({ message: "x" }),
     new ToolExecutionError({ message: "x", retryable: false }),
-    new Error("x"),
-    "not an error",
   ])
     expect(statusOf(error)).toBe(400);
+  expect(statusOf(new Error("x"))).toBe(500);
+  expect(statusOf("not an error")).toBe(500);
 });
 
 test("error responses expose only the user-facing message", async () => {
@@ -60,8 +60,8 @@ test("error responses expose only the user-facing message", async () => {
     error: "Something went wrong.",
   });
   const defect = causeResponse(Cause.die(new Error("Disk full.")));
-  expect(defect.status).toBe(400);
-  expect(await defect.json()).toEqual({ error: "Disk full." });
+  expect(defect.status).toBe(500);
+  expect(await defect.json()).toEqual({ error: "Something went wrong." });
   const interrupted = causeResponse(Cause.interrupt());
   expect(interrupted.status).toBe(400);
 });
