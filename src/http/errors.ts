@@ -78,13 +78,33 @@ const statusByTag: Readonly<Record<string, number>> = {
 
 export const statusOf = (error: unknown): number =>
   Predicate.hasProperty(error, "_tag") &&
-  Predicate.isString(error._tag) &&
-  error._tag in statusByTag
-    ? statusByTag[error._tag]
-    : 400;
+  Predicate.isString(error._tag)
+    ? error._tag in statusByTag
+      ? statusByTag[error._tag]
+      : error._tag === "BadRequest" ||
+          error._tag === "FinderError" ||
+          error._tag === "LookupCancelled"
+        ? 400
+        : 500
+    : 500;
 
-export const errorResponse = (error: unknown): Response =>
-  json({ error: messageOf(error) }, statusOf(error));
+/** Convert only API errors into client-visible messages. Defects and arbitrary
+ * thrown Errors may contain paths, command lines, or other internal details. */
+export const errorResponse = (error: unknown): Response => {
+  const tag =
+    Predicate.hasProperty(error, "_tag") && Predicate.isString(error._tag)
+      ? error._tag
+      : undefined;
+  const publicError = tag !== undefined &&
+    (tag in statusByTag ||
+      tag === "BadRequest" ||
+      tag === "FinderError" ||
+      tag === "LookupCancelled");
+  return json(
+    { error: publicError ? messageOf(error) : "Something went wrong." },
+    statusOf(error),
+  );
+};
 
 /** Maps any terminal cause (typed failure or defect) to a JSON response. */
 export const causeResponse = (cause: Cause.Cause<unknown>): Response =>

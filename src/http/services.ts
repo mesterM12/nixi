@@ -121,31 +121,41 @@ export class MediaLookup extends Context.Service<
     readonly checkCookies: (browser: Browser) => Effect.Effect<CookieAccess>;
   }
 >()("nixi/http/MediaLookup") {
-  static readonly layer: Layer.Layer<MediaLookup> = Layer.succeed(
-    MediaLookup,
-    MediaLookup.of({
-      inspect: (url, options) =>
-        inspectVideoEffect(url, options).pipe(
-          Effect.provide(ProcessRunnerLive(runTool)),
-          Effect.mapError((error) =>
-            error instanceof ToolSpawnError
-              ? new ServiceUnavailable({ message: error.message })
-              : error,
-          ),
-        ),
-      checkCookies: (browser) =>
-        checkCookieAccessEffect(browser).pipe(
-          Effect.provide(ProcessRunnerLive(runTool)),
-          Effect.catch((error) =>
-            Effect.succeed<CookieAccess>({
-              browser,
-              ok: false,
-              count: 0,
-              message: messageOf(error, "Could not check browser cookies."),
-            }),
-          ),
-        ),
-    }),
+  /** Media lookup over the supplied runner. Keeping the runner in the layer's
+   * environment makes lookups composable and straightforward to test. */
+  static readonly layerWith = (): Layer.Layer<MediaLookup, never, ProcessRunner> =>
+    Layer.effect(
+      MediaLookup,
+      Effect.gen(function* () {
+        const context = yield* Effect.context<ProcessRunner>();
+        return MediaLookup.of({
+          inspect: (url, options) =>
+            inspectVideoEffect(url, options).pipe(
+              Effect.provideContext(context),
+              Effect.mapError((error) =>
+                error instanceof ToolSpawnError
+                  ? new ServiceUnavailable({ message: error.message })
+                  : error,
+              ),
+            ),
+          checkCookies: (browser) =>
+            checkCookieAccessEffect(browser).pipe(
+              Effect.provideContext(context),
+              Effect.catch((error) =>
+                Effect.succeed<CookieAccess>({
+                  browser,
+                  ok: false,
+                  count: 0,
+                  message: messageOf(error, "Could not check browser cookies."),
+                }),
+              ),
+            ),
+        });
+      }),
+    );
+
+  static readonly layer: Layer.Layer<MediaLookup> = MediaLookup.layerWith().pipe(
+    Layer.provide(ProcessRunnerLive(runTool)),
   );
 }
 
