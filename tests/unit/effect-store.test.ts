@@ -125,18 +125,114 @@ describe("JobStore service", () => {
     expect(error).toMatchObject({ _tag: "StoreError", message: "disk full" });
   });
 
-  test("malformed persisted JSON is rejected at the Store boundary", () => {
+  test("malformed persisted rows are skipped instead of breaking startup", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const store = new Store(":memory:");
     try {
-      store.db
-        .prepare("INSERT INTO jobs(id,data) VALUES(?,?)")
-        .run("bad", JSON.stringify({ id: "bad", status: "invalid" }));
-      expect(() => store.jobs()).toThrow();
-      store.db
-        .prepare("INSERT INTO settings(id,data) VALUES(1,?)")
-        .run(JSON.stringify({ concurrency: 99 }));
-      expect(() => store.settings()).toThrow();
+      const good = job("good", "2025-01-02T00:00:00.000Z");
+      store.save(good);
+      const insert = store.db.prepare("INSERT INTO jobs(id,data) VALUES(?,?)");
+      insert.run(
+        "status",
+        JSON.stringify({ ...good, id: "status", status: "invalid" }),
+      );
+      insert.run("truncated", '{"id":"truncated","url":');
+      insert.run(
+        "relative",
+        JSON.stringify({ ...good, id: "relative", directory: "downloads/x" }),
+      );
+      insert.run(
+        "file",
+        JSON.stringify({
+          ...good,
+          id: "file",
+          files: [{ path: "x.mp4", name: "x.mp4", size: 1 }],
+        }),
+      );
+      insert.run(
+        "negative",
+        JSON.stringify({
+          ...good,
+          id: "negative",
+          files: [{ path: "/tmp/x.mp4", name: "x.mp4", size: -1 }],
+        }),
+      );
+      insert.run("mismatch", JSON.stringify({ ...good, id: "other" }));
+      insert.run("array", "[]");
+      expect(store.jobs().map((value) => value.id)).toEqual(["good"]);
+      expect(store.invalidRows.sort()).toEqual([
+        "array",
+        "file",
+        "mismatch",
+        "negative",
+        "relative",
+        "status",
+        "truncated",
+      ]);
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringMatching(/skipped 7 unreadable/),
+      );
+      // Skipped rows are kept for inspection, never deleted.
+      expect(
+        (
+          store.db.prepare("SELECT COUNT(*) AS n FROM jobs").get() as {
+            n: number;
+          }
+        ).n,
+      ).toBe(8);
     } finally {
+      store.close();
+    }
+  });
+
+  test("unreadable saved settings fall back to the defaults", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = new Store(":memory:");
+    try {
+      const write = (value: string) =>
+        store.db
+          .prepare(
+            "INSERT INTO settings(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+          )
+          .run(value);
+      const valid = { ...defaultSettings(), downloadDir: "/tmp/nixi-saved" };
+      for (const value of [
+        JSON.stringify({ ...valid, concurrency: 0 }),
+        JSON.stringify({ ...valid, concurrency: 99 }),
+        JSON.stringify({ ...valid, downloadDir: "relative/folder" }),
+        JSON.stringify({ ...valid, downloadDir: "" }),
+        "{not json",
+      ]) {
+        write(value);
+        expect(store.settings()).toEqual(defaultSettings());
+      }
+      expect(warn).toHaveBeenCalledTimes(5);
+      write(JSON.stringify(valid));
+      expect(store.settings()).toEqual(valid);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a queue opened over malformed rows still starts", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { Queue } = await import("../../src/queue");
+    const store = new Store(":memory:");
+    store.db
+      .prepare("INSERT INTO settings(id,data) VALUES(1,?)")
+      .run(JSON.stringify({ ...defaultSettings(), concurrency: 0 }));
+    store.db.prepare("INSERT INTO jobs(id,data) VALUES(?,?)").run("bad", "{");
+    const queue = new Queue(store, {
+      executor: {
+        download: () => Effect.never,
+        convert: () => Effect.never,
+      },
+    });
+    try {
+      expect(queue.jobs).toEqual([]);
+      expect(queue.settings.concurrency).toBe(defaultSettings().concurrency);
+    } finally {
+      await queue.shutdown();
       store.close();
     }
   });

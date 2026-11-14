@@ -12,6 +12,7 @@ import {
 import type { Job } from "../types";
 import {
   ProcessRunner,
+  settlementOf,
   ToolExecutionError,
   ToolSpawnError,
   type ProcessResult,
@@ -63,11 +64,13 @@ export class JobExecutor extends Context.Service<
 
 export type JobExecutorService = JobExecutor["Service"];
 
-/** Stops a process and waits until it has actually exited. */
-const stopProcess = (process: RunningProcess) =>
-  Effect.promise(async () => {
+/** Stops yt-dlp and waits, without a bound, until it has actually exited:
+ * the queue keeps the job's slot until then (`runTool` escalates to SIGKILL
+ * after 3 seconds). */
+const stopDownload = (process: RunningProcess) =>
+  Effect.promise(() => {
     process.cancel();
-    await (process.settled ?? process.done.then(() => undefined, () => undefined));
+    return settlementOf(process);
   });
 
 const makeJobExecutor = Effect.fnUntraced(function* (ytDlp: string | null) {
@@ -103,7 +106,7 @@ const makeJobExecutor = Effect.fnUntraced(function* (ytDlp: string | null) {
         // A finished process needs no cleanup; anything else (interruption,
         // a rejected stream) must not leave yt-dlp running.
         (process, exit) =>
-          Exit.isSuccess(exit) ? Effect.void : stopProcess(process),
+          Exit.isSuccess(exit) ? Effect.void : stopDownload(process),
       ),
     convert: (job, path, onLine) =>
       (job.options.format === "original"

@@ -14,6 +14,8 @@ import {
 } from "../../src/http/errors";
 import { ValidationError } from "../../src/effect/validation";
 import { ToolExecutionError } from "../../src/effect/services";
+import { toolPaths } from "../../src/config";
+import { MediaLookup } from "../../src/http/services";
 import {
   concat,
   mount,
@@ -110,4 +112,31 @@ test("routers compose in order, mount resolves before method checks and fall thr
   expect(await run("GET", "/items/9")).toBe("fallthrough");
   expect(seen).toEqual(["3", "0", "9"]);
   expect(Option.isNone(Effect.runSync(concat()(input("GET", "/"))))).toBe(true);
+});
+
+test("a preview without yt-dlp is ServiceUnavailable (503), not a 400", async () => {
+  const saved = toolPaths.ytDlp;
+  toolPaths.ytDlp = null;
+  try {
+    const error = await Effect.runPromise(
+      MediaLookup.use((media) =>
+        Effect.flip(
+          media.inspect("https://example.com/v", {
+            format: "video",
+            quality: "best",
+            playlist: false,
+            cookiesBrowser: "none",
+            subtitles: false,
+          }),
+        ),
+      ).pipe(Effect.provide(MediaLookup.layer)),
+    );
+    expect(error).toMatchObject({
+      _tag: "ServiceUnavailable",
+      message: expect.stringMatching(/yt-dlp is missing/),
+    });
+    expect(statusOf(error)).toBe(503);
+  } finally {
+    toolPaths.ytDlp = saved;
+  }
 });

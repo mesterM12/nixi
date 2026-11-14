@@ -1,11 +1,15 @@
-import { spawn } from "node:child_process";
 import { Context, Deferred, Effect, Layer, Ref } from "effect";
 import {
   checkCookieAccessEffect,
   inspectVideoEffect,
   runTool,
 } from "../engine";
-import { ProcessRunnerLive } from "../effect/services";
+import {
+  ProcessRunner,
+  ProcessRunnerLive,
+  runProcessEffect,
+  ToolSpawnError,
+} from "../effect/services";
 import type { Queue } from "../queue";
 import type {
   Browser,
@@ -17,6 +21,7 @@ import type {
 import {
   FinderError,
   LookupCancelled,
+  ServiceUnavailable,
   TooManyRequests,
   messageOf,
 } from "./errors";
@@ -34,6 +39,8 @@ export class AppState extends Context.Service<
   }
 >()("nixi/http/AppState") {}
 
+const FINDER_FAILED = "Finder could not open this path.";
+
 /** macOS Finder integration (`/usr/bin/open`). */
 export class Finder extends Context.Service<
   Finder,
@@ -44,68 +51,62 @@ export class Finder extends Context.Service<
     ) => Effect.Effect<void, FinderError>;
   }
 >()("nixi/http/Finder") {
-  static readonly layer: Layer.Layer<Finder> = Layer.succeed(
-    Finder,
-    Finder.of({
+  /**
+   * Runs `executable` (normally `/usr/bin/open`) through `ProcessRunner`, so
+   * it shares the process lifecycle of every other tool: interrupting the
+   * request (client disconnect, shutdown) stops the process group, escalates
+   * to SIGKILL, and waits for the child to exit before the effect completes.
+   */
+  static readonly make = Effect.fnUntraced(function* (
+    executable = "/usr/bin/open",
+    platform: NodeJS.Platform = process.platform,
+  ) {
+    const context = yield* Effect.context<ProcessRunner>();
+    return Finder.of({
       open: (path, options) =>
-        Effect.callback<void, FinderError>((resume, signal) => {
-          if (process.platform !== "darwin") {
-            resume(
-              Effect.fail(
-                new FinderError({
-                  message: "Opening Finder is only available on macOS.",
-                }),
-              ),
-            );
-            return;
-          }
-          const child = spawn(
-            "/usr/bin/open",
-            options?.reveal ? ["-R", path] : [path],
-            { stdio: "ignore" },
-          );
-          let settled = false;
-          const finish = (result: Effect.Effect<void, FinderError>) => {
-            if (!settled) {
-              settled = true;
-              resume(result);
-            }
-          };
-          child.once("error", (error) =>
-            finish(Effect.fail(new FinderError({ message: messageOf(error) }))),
-          );
-          child.once("close", (code) =>
-            finish(
-              code === 0
-                ? Effect.void
-                : Effect.fail(
-                    new FinderError({
-                      message: "Finder could not open this path.",
-                    }),
-                  ),
-            ),
-          );
-
-          // Effect.async runs this finalizer when the fiber is interrupted. Kill
-          // first, then await close so the OS child cannot outlive the effect.
-          return Effect.promise(
-            () =>
-              new Promise<void>((resolve) => {
-                if (child.exitCode !== null || child.signalCode !== null) {
-                  resolve();
-                } else {
-                  child.once("close", () => resolve());
-                  child.kill("SIGTERM");
-                }
+        platform !== "darwin"
+          ? Effect.fail(
+              new FinderError({
+                message: "Opening Finder is only available on macOS.",
               }),
-          ).pipe(Effect.asVoid);
+            )
+          : runProcessEffect(
+              executable,
+              options?.reveal ? ["-R", path] : [path],
+              () => {},
+              "30 seconds",
+            ).pipe(
+              Effect.provideContext(context),
+              Effect.asVoid,
+              Effect.mapError(
+                (error) =>
+                  new FinderError({
+                    message:
+                      error._tag === "ToolSpawnError"
+                        ? error.message
+                        : FINDER_FAILED,
+                  }),
+              ),
+            ),
+    });
+  });
 
-        }),
-    }),
+  /** Finder over the `ProcessRunner` in context (tests inject one). */
+  static readonly layerWith = (
+    executable?: string,
+    platform?: NodeJS.Platform,
+  ): Layer.Layer<Finder, never, ProcessRunner> =>
+    Layer.effect(Finder, Finder.make(executable, platform));
+
+  static readonly layer: Layer.Layer<Finder> = Finder.layerWith().pipe(
+    Layer.provide(ProcessRunnerLive(runTool)),
   );
 }
 
-export type InspectError = Effect.Error<ReturnType<typeof inspectVideoEffect>>;
+/** Preview failures. A tool that cannot be started (yt-dlp missing) is
+ * `ServiceUnavailable`, like `POST /api/jobs` without its tools. */
+export type InspectError =
+  Effect.Error<ReturnType<typeof inspectVideoEffect>> | ServiceUnavailable;
 
 /** Read-only media lookups backed by yt-dlp: link previews and the browser
  * cookie access check. */
@@ -126,6 +127,11 @@ export class MediaLookup extends Context.Service<
       inspect: (url, options) =>
         inspectVideoEffect(url, options).pipe(
           Effect.provide(ProcessRunnerLive(runTool)),
+          Effect.mapError((error) =>
+            error instanceof ToolSpawnError
+              ? new ServiceUnavailable({ message: error.message })
+              : error,
+          ),
         ),
       checkCookies: (browser) =>
         checkCookieAccessEffect(browser).pipe(

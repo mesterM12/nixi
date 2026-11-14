@@ -1,6 +1,15 @@
 import type { Server as HttpServer } from "node:http";
 import { serve } from "@hono/node-server";
-import { Cause, Duration, Effect, Exit, Runtime, Schema } from "effect";
+import {
+  Cause,
+  Duration,
+  Effect,
+  Exit,
+  Runtime,
+  Schedule,
+  Schema,
+} from "effect";
+import { json } from "../http/errors";
 
 /** The HTTP port could not be claimed (for example another nixi is running). */
 export class ServerListenError extends Schema.TaggedError<ServerListenError>()(
@@ -31,11 +40,12 @@ export type HttpListener = {
   readonly server: HttpServer;
   readonly url: string;
   readonly setHandler: (handler: Handler) => void;
-  /** Stops accepting connections and drops open ones. Idempotent. */
+  /** Stops accepting new connections; open ones keep being served (and
+   * idle keep-alive ones are closed). Idempotent. */
   readonly stopAccepting: Effect.Effect<void>;
 };
 
-const starting: Handler = () => new Response("Starting nixi", { status: 503 });
+const starting: Handler = () => json({ error: "nixi is starting." }, 503);
 
 /**
  * Claims the port as a scoped resource. Requests are answered with 503 until
@@ -45,6 +55,9 @@ const starting: Handler = () => new Response("Starting nixi", { status: 503 });
 export const listen = Effect.fn("nixi.http.listen")(function* (options: {
   readonly hostname: string;
   readonly port: number;
+  /** How long open connections may take to finish once the scope closes
+   * before they are dropped. Defaults to 2 seconds. */
+  readonly drainTimeout?: Duration.Input;
 }) {
   let handler = starting;
   const server = yield* Effect.acquireRelease(
@@ -76,7 +89,21 @@ export const listen = Effect.fn("nixi.http.listen")(function* (options: {
         server.closeAllConnections();
       });
     }),
-    (server) => Effect.promise(() => close(server)),
+    // Let responses that are still being written (for example the end of an
+    // event stream) reach the client, then drop whatever is left.
+    // Connections that finish their last response become idle keep-alive
+    // connections, which `server.close()` does not revisit, so close idle
+    // ones periodically while waiting.
+    (server) =>
+      Effect.promise(() => stopListening(server)).pipe(
+        Effect.raceFirst(
+          Effect.sync(() => server.closeIdleConnections()).pipe(
+            Effect.repeat(Schedule.spaced("25 millis")),
+          ),
+        ),
+        Effect.timeoutOption(options.drainTimeout ?? Duration.seconds(2)),
+        Effect.andThen(Effect.promise(() => close(server))),
+      ),
   );
   const address = server.address();
   const port =
@@ -89,18 +116,24 @@ export const listen = Effect.fn("nixi.http.listen")(function* (options: {
     setHandler: (next: Handler) => {
       handler = next;
     },
-    stopAccepting: Effect.sync(() => void close(server)),
+    stopAccepting: Effect.sync(() => void stopListening(server)),
   } satisfies HttpListener;
 });
 
 const closing = new WeakMap<HttpServer, Promise<void>>();
-const close = (server: HttpServer) => {
+/** `server.close()`: no new connections; resolves once all have ended. */
+const stopListening = (server: HttpServer) => {
   let promise = closing.get(server);
   if (!promise) {
     promise = new Promise<void>((resolve) => server.close(() => resolve()));
-    server.closeAllConnections();
     closing.set(server, promise);
   }
+  return promise;
+};
+/** Stops listening and drops every remaining connection. */
+const close = (server: HttpServer) => {
+  const promise = stopListening(server);
+  server.closeAllConnections();
   return promise;
 };
 
@@ -108,13 +141,16 @@ const close = (server: HttpServer) => {
  * Claims the port, builds the app, and starts the queue — in that order, so a
  * second process can never recover jobs still being downloaded by the first.
  *
- * Closing the scope runs shutdown in reverse: stop accepting connections, shut
- * the app down (bounded by `shutdownTimeout`), then wait for the server to
- * finish closing.
+ * Closing the scope runs shutdown in reverse: stop accepting new connections,
+ * shut the app down (bounded by `shutdownTimeout`) while open connections can
+ * still receive its responses — ended event streams, cancelled lookups, `503`
+ * for later requests — then drop any remaining connections and wait for the
+ * server to finish closing.
  */
 export const serveApp = Effect.fn("nixi.server.start")(function* (options: {
   readonly hostname: string;
   readonly port: number;
+  readonly drainTimeout?: Duration.Input;
   readonly makeApp: () => ManagedApp;
   readonly shutdownTimeout?: Duration.Input;
 }) {

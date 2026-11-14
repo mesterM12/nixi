@@ -2,6 +2,7 @@ import { Effect, Exit, Scope } from "effect";
 import { expect, test } from "vitest";
 import {
   AppStartError,
+  listen,
   type ManagedApp,
   serveApp,
   ServerListenError,
@@ -88,4 +89,49 @@ test("bounds a hung app shutdown and still closes the server", async () => {
   );
   await Effect.runPromise(close);
   expect(listener.server.listening).toBe(false);
+});
+
+test("open responses still receive the app's shutdown output before connections drop", async () => {
+  let finish!: () => void;
+  const makeApp = (): ManagedApp => ({
+    // Like an SSE stream: open until the app shuts down.
+    fetch: () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const encoder = new TextEncoder();
+            controller.enqueue(encoder.encode("open;"));
+            finish = () => {
+              controller.enqueue(encoder.encode("closed by shutdown"));
+              controller.close();
+            };
+          },
+        }),
+      ),
+    start: () => {},
+    shutdown: async () => finish(),
+  });
+  const { listener, close } = await open(makeApp);
+  const response = await fetch(listener.url);
+  const body = response.text();
+  await Effect.runPromise(close);
+  expect(await body).toBe("open;closed by shutdown");
+  expect(listener.server.listening).toBe(false);
+});
+
+test("requests that arrive before the app is ready get a JSON 503", async () => {
+  const listener = await Effect.runPromise(
+    Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const value = yield* listen({ hostname: "127.0.0.1", port: 0 }).pipe(
+        Scope.provide(scope),
+      );
+      return { value, scope };
+    }),
+  );
+  const response = await fetch(listener.value.url);
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ error: "nixi is starting." });
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  await Effect.runPromise(Scope.close(listener.scope, Exit.void));
 });

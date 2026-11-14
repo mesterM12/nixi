@@ -12,6 +12,7 @@ import {
   ToolExecutionError,
   ToolSpawnError,
   isRetryableToolError,
+  withProcess,
   type RunningProcess,
 } from "./effect/services";
 
@@ -19,14 +20,36 @@ export type { RunningProcess } from "./effect/services";
 
 export const META = "NIXI_META:";
 
-// nixi owns retries; yt-dlp gets one attempt per Effect retry. The outer
-// timeout is the total preview budget, not a per-attempt budget.
+// nixi owns preview retries; yt-dlp gets one attempt per Effect retry. The
+// outer timeout is the total preview budget, not a per-attempt budget.
 const PREVIEW_ATTEMPT_TIMEOUT = "30 seconds";
 const PREVIEW_TOTAL_TIMEOUT = "90 seconds";
 export const PROGRESS = "NIXI_PROGRESS:";
 export const FILE = "NIXI_FILE:";
 
-export function commonArgs(options: Options): string[] {
+/**
+ * yt-dlp's own retry budget per invocation. Previews are retried by an Effect
+ * policy (`inspectVideoEffect`), so yt-dlp must not retry them as well or the
+ * two budgets multiply. Downloads have no outer retry (a failed download is
+ * retried by the user), so they keep yt-dlp's network and extractor retries.
+ */
+export const lookupRetryArgs = [
+  "--retries",
+  "0",
+  "--extractor-retries",
+  "0",
+] as const;
+export const downloadRetryArgs = [
+  "--retries",
+  "3",
+  "--extractor-retries",
+  "2",
+] as const;
+
+export function commonArgs(
+  options: Options,
+  retries: readonly string[] = lookupRetryArgs,
+): string[] {
   const args = [
     "--ignore-config",
     "--no-color",
@@ -34,12 +57,7 @@ export function commonArgs(options: Options): string[] {
     "utf-8",
     "--socket-timeout",
     "30",
-    // Retry ownership stays in nixi (Effect/queue policies), so one yt-dlp
-    // invocation cannot multiply the outer retry budget.
-    "--retries",
-    "0",
-    "--extractor-retries",
-    "0",
+    ...retries,
   ];
   if (toolPaths.ffmpeg) args.push("--ffmpeg-location", toolPaths.ffmpeg);
   if (toolPaths.runtime)
@@ -54,7 +72,7 @@ export function downloadArgs(
   directory: string,
 ): string[] {
   const args = [
-    ...commonArgs(options),
+    ...commonArgs(options, downloadRetryArgs),
     options.playlist ? "--yes-playlist" : "--no-playlist",
     "--newline",
     "--progress",
@@ -200,7 +218,10 @@ export function runTool(
       }
       child.once("error", (error) => {
         cleanup();
-        settle();
+        // A spawn failure means there is no child to wait for. Any other
+        // error (for example a failed kill) leaves a live child: `settled`
+        // waits for its "close" instead.
+        if (child.pid === undefined) settle();
         reject(error);
       });
       child.once("close", (code) => {
@@ -217,6 +238,10 @@ export function runTool(
       });
     },
   );
+  // `done` is always observed by its owner, except when an interruption lands
+  // right after spawning (the owner then only awaits `settled`). Never let
+  // that turn a spawn failure into an unhandled rejection.
+  done.catch(() => {});
   return { done, settled, cancel };
 }
 export function explainError(stderr: string, browser?: Browser): string {
@@ -272,21 +297,23 @@ export function parseInfo(output: string): VideoInfo {
  * Effect-native preview program. It requires ProcessRunner so tests can supply
  * a deterministic implementation without mocking Node's child-process module.
  */
-const inspectVideoProgram = Effect.fn("inspectVideo")(
-  function* (
-    url: string,
-    options: Options,
-  ): Effect.fn.Return<VideoInfo, Error | ToolExecutionError, ProcessRunner> {
-    const lines: string[] = [];
-    if (!toolPaths.ytDlp)
-      return yield* new ToolSpawnError({
-        executable: "yt-dlp",
-        message:
-          "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.",
-        retryable: false,
-      });
-    const ytDlp = toolPaths.ytDlp;
-    const running = yield* ProcessRunner.use((runner) =>
+const inspectVideoProgram = Effect.fn("inspectVideo")(function* (
+  url: string,
+  options: Options,
+): Effect.fn.Return<VideoInfo, Error | ToolExecutionError, ProcessRunner> {
+  const lines: string[] = [];
+  if (!toolPaths.ytDlp)
+    return yield* new ToolSpawnError({
+      executable: "yt-dlp",
+      message:
+        "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.",
+      retryable: false,
+    });
+  const ytDlp = toolPaths.ytDlp;
+  // Spawning happens inside the bracket's acquire step, so an interruption
+  // (timeout, disconnect, shutdown) cannot orphan the child.
+  return yield* withProcess(
+    ProcessRunner.use((runner) =>
       runner.run(
         ytDlp,
         [
@@ -303,61 +330,47 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(
           if (line.startsWith("{")) lines.push(line);
         },
       ),
-    );
-    return yield* Effect.acquireUseRelease(
-      Effect.succeed(running),
-      (process) =>
-        Effect.tryPromise({
-          try: () => process.done,
-          catch: (error) =>
-            error instanceof Error ? error : new Error(String(error)),
-        }).pipe(
-          Effect.timeoutOrElse({
-            duration: PREVIEW_ATTEMPT_TIMEOUT,
-            orElse: () =>
-              Effect.fail(
+    ),
+    (process) =>
+      Effect.tryPromise({
+        try: () => process.done,
+        catch: (error) =>
+          error instanceof Error ? error : new Error(String(error)),
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: PREVIEW_ATTEMPT_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new ToolExecutionError({
+                message: "The video lookup timed out. Try again.",
+                retryable: true,
+              }),
+            ),
+        }),
+        Effect.flatMap((result) =>
+          result.code === 0
+            ? Effect.try({
+                try: () => {
+                  if (!lines.length)
+                    throw new Error("No video information was returned.");
+                  return parseInfo(lines.join("\n"));
+                },
+                catch: (error) =>
+                  error instanceof Error ? error : new Error(String(error)),
+              })
+            : Effect.fail(
                 new ToolExecutionError({
-                  message: "The video lookup timed out. Try again.",
-                  retryable: true,
-                }),
-              ),
-          }),
-          Effect.flatMap((result) =>
-            result.code === 0
-              ? Effect.try({
-                  try: () => {
-                    if (!lines.length)
-                      throw new Error("No video information was returned.");
-                    return parseInfo(lines.join("\n"));
-                  },
-                  catch: (error) =>
-                    error instanceof Error ? error : new Error(String(error)),
-                })
-              : Effect.fail(
-                  new ToolExecutionError({
-                    message: explainError(
-                      result.stderr,
-                      options.cookiesBrowser,
-                    ),
-                    retryable: /timed out|timeout|temporar|503|network|video response was too large/i.test(
+                  message: explainError(result.stderr, options.cookiesBrowser),
+                  retryable:
+                    /timed out|timeout|temporar|503|network|video response was too large/i.test(
                       explainError(result.stderr, options.cookiesBrowser),
                     ) && !/429|too many requests/i.test(result.stderr),
-                  }),
-                ),
-          ),
+                }),
+              ),
         ),
-      (process) =>
-        Effect.timeoutOption(
-          Effect.promise(async () => {
-            process.cancel();
-            await (process.settled ?? process.done.then(() => undefined, () => undefined));
-          }),
-          "5 seconds",
-        ).pipe(Effect.ignore),
-    );
-  },
-  Effect.withSpan("nixi.preview"),
-);
+      ),
+  );
+}, Effect.withSpan("nixi.preview"));
 
 export const inspectVideoEffect = (url: string, options: Options) =>
   inspectVideoProgram(url, options).pipe(
@@ -459,33 +472,24 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
             catch: (error) =>
               error instanceof Error ? error : new Error(String(error)),
           });
-          const running = yield* ProcessRunner.use((runner) =>
-            runner.run(
-              ytDlp,
-              args,
-              (line) => {
-                const match = /Extracted (\d+) cookies/.exec(line);
-                if (match) count = Number(match[1]);
-              },
-              10000,
+          const result = yield* withProcess(
+            ProcessRunner.use((runner) =>
+              runner.run(
+                ytDlp,
+                args,
+                (line) => {
+                  const match = /Extracted (\d+) cookies/.exec(line);
+                  if (match) count = Number(match[1]);
+                },
+                10000,
+              ),
             ),
-          );
-          const result = yield* Effect.acquireUseRelease(
-            Effect.succeed(running),
             (process) =>
               Effect.tryPromise({
                 try: () => process.done,
                 catch: (error) =>
                   error instanceof Error ? error : new Error(String(error)),
               }),
-            (process) =>
-              Effect.timeoutOption(
-                Effect.promise(async () => {
-                  process.cancel();
-                  await (process.settled ?? process.done.then(() => undefined, () => undefined));
-                }),
-                "5 seconds",
-              ).pipe(Effect.ignore),
           );
           if (result.code !== 0)
             return {

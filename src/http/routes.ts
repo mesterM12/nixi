@@ -270,10 +270,8 @@ const jobs = mount(
       ({ job, index }) =>
         Effect.gen(function* () {
           const { queue } = yield* AppState;
-          const file = yield* Effect.try({
-            try: () => queue.file(job, Number(index)),
-            catch: fileGone,
-          });
+          // One check-and-open: the descriptor is verified to be the file
+          // inside the capture folder, so it is streamed rather than the path.
           const opened = yield* Effect.try({
             try: () => queue.openFile(job, Number(index)),
             catch: fileGone,
@@ -285,7 +283,7 @@ const jobs = mount(
             {
               headers: {
                 ...securityHeaders,
-                "Content-Disposition": contentDisposition(file.name),
+                "Content-Disposition": contentDisposition(opened.name),
               },
             },
           );

@@ -2,11 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
 import { database, defaultDownloadDir } from "./config";
 import type { Job, Settings } from "./types";
-import {
-  PersistedJob,
-  PersistedSettings,
-} from "./effect/validation";
-import { Schema } from "effect";
+import { PersistedJobJson, PersistedSettingsJson } from "./effect/validation";
+import { Result, Schema } from "effect";
 
 /** Synchronous persistence contract implemented by `Store`. The Effect
  * `JobStore` service (src/effect/job-store.ts) wraps any implementation. */
@@ -17,6 +14,26 @@ export interface StorePort {
   settings(): Settings;
   saveSettings(value: Settings): void;
   close(): void;
+}
+
+const decodeJobJson = Schema.decodeUnknownResult(PersistedJobJson);
+const decodeSettingsJson = Schema.decodeUnknownResult(PersistedSettingsJson);
+
+/** Decodes stored job rows, separating valid jobs (newest first) from the
+ * ids of rows that are not valid `PersistedJob` JSON. */
+export function decodePersistedJobs(
+  rows: ReadonlyArray<{ readonly id: string; readonly data: string }>,
+): { jobs: Job[]; invalid: string[] } {
+  const jobs: Job[] = [];
+  const invalid: string[] = [];
+  for (const row of rows) {
+    const decoded = decodeJobJson(row.data);
+    if (Result.isSuccess(decoded) && decoded.success.id === row.id)
+      jobs.push(decoded.success as Job);
+    else invalid.push(row.id);
+  }
+  jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return { jobs, invalid };
 }
 
 export const defaultSettings = (): Settings => ({
@@ -50,12 +67,26 @@ export class Store implements StorePort {
       "INSERT INTO settings(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
     );
   }
+  /** Stored rows that failed validation the last time they were read. */
+  invalidRows: string[] = [];
+  /**
+   * All valid jobs, newest first. A row that is not valid JSON or does not
+   * match `PersistedJob` (hand-edited, truncated, or written by an
+   * incompatible version) is skipped and reported instead of preventing
+   * nixi from starting. Skipped rows stay in the database untouched.
+   */
   jobs(): Job[] {
-    return (
-      this.db.prepare("SELECT data FROM jobs").all() as { data: string }[]
-    )
-      .map((row) => Schema.decodeUnknownSync(PersistedJob)(JSON.parse(row.data)) as Job)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const rows = this.db.prepare("SELECT id, data FROM jobs").all() as {
+      id: string;
+      data: string;
+    }[];
+    const decoded = decodePersistedJobs(rows);
+    this.invalidRows = decoded.invalid;
+    if (decoded.invalid.length)
+      console.warn(
+        `nixi skipped ${decoded.invalid.length} unreadable download record(s): ${decoded.invalid.join(", ")}`,
+      );
+    return decoded.jobs;
   }
   save(job: Job) {
     this.upsert.run(job.id, JSON.stringify(job));
@@ -63,11 +94,17 @@ export class Store implements StorePort {
   remove(id: string) {
     this.deleteJob.run(id);
   }
+  /** Saved settings, or the defaults when none were saved or the saved row
+   * is unreadable (it is then replaced on the next save). */
   settings(): Settings {
     const row = this.readSettings.get() as { data: string } | undefined;
-    return row
-      ? (Schema.decodeUnknownSync(PersistedSettings)(JSON.parse(row.data)) as Settings)
-      : defaultSettings();
+    if (!row) return defaultSettings();
+    const decoded = decodeSettingsJson(row.data);
+    if (Result.isSuccess(decoded)) return decoded.success as Settings;
+    console.warn(
+      "nixi ignored unreadable saved settings and is using the defaults.",
+    );
+    return defaultSettings();
   }
   saveSettings(value: Settings) {
     this.writeSettings.run(JSON.stringify(value));

@@ -34,7 +34,19 @@ export const Format = Schema.Literals(formats);
 export const Quality = Schema.Literals(qualities);
 export const Browser = Schema.Literals(browsers);
 
-/** Schemas for values crossing the SQLite JSON persistence boundary. */
+/** An absolute filesystem path, as nixi writes them (no control
+ * characters). Relative paths would silently resolve against the cwd. */
+const AbsolutePath = Schema.String.check(
+  Schema.makeFilter(
+    (value: string) => isAbsolute(value) && !/[\x00-\x1f]/.test(value),
+    { expected: "an absolute path" },
+  ),
+);
+
+/** Schemas for values crossing the SQLite JSON persistence boundary. They
+ * enforce the invariants the queue relies on: a stored concurrency of 0
+ * would stall every download, and relative folders would resolve against
+ * whatever directory nixi happens to be started from. */
 export const PersistedOptions = Schema.Struct({
   format: Format,
   quality: Quality,
@@ -44,26 +56,36 @@ export const PersistedOptions = Schema.Struct({
 });
 export const PersistedSettings = Schema.Struct({
   ...PersistedOptions.fields,
-  downloadDir: Schema.String,
-  concurrency: Schema.Int,
+  downloadDir: AbsolutePath,
+  concurrency: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4 })),
 });
 export const DownloadFile = Schema.Struct({
-  path: Schema.String,
+  path: AbsolutePath,
   name: Schema.String,
-  size: Schema.Number,
+  size: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
 });
 export const JobStatus = Schema.Literals([
-  "queued", "extracting", "downloading", "processing", "completed", "failed", "cancelled",
+  "queued",
+  "extracting",
+  "downloading",
+  "processing",
+  "completed",
+  "failed",
+  "cancelled",
 ] as const);
 export const PersistedJob = Schema.Struct({
-  id: Schema.String,
+  id: Schema.String.check(
+    Schema.makeFilter((value: string) => value.length > 0, {
+      expected: "a non-empty id",
+    }),
+  ),
   url: Schema.String,
   title: Schema.String,
   site: Schema.String,
   thumbnail: Schema.NullOr(Schema.String),
   status: JobStatus,
   options: PersistedOptions,
-  directory: Schema.String,
+  directory: AbsolutePath,
   progress: Schema.Number,
   speed: Schema.NullOr(Schema.Number),
   eta: Schema.NullOr(Schema.Number),
@@ -74,6 +96,10 @@ export const PersistedJob = Schema.Struct({
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
+
+/** Persisted JSON text decoded and validated in one step. */
+export const PersistedJobJson = Schema.fromJsonString(PersistedJob);
+export const PersistedSettingsJson = Schema.fromJsonString(PersistedSettings);
 
 const notAbsolute = "The download folder must start with / or ~/.";
 

@@ -2,6 +2,7 @@ import { Cause, Effect, Result } from "effect";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   commonArgs,
+  downloadArgs,
   inspectVideoEffect,
   type RunningProcess,
 } from "../../src/engine";
@@ -23,7 +24,9 @@ const options: Options = {
 
 afterEach(() => vi.restoreAllMocks());
 
-function fakeLayer(factory: (attempt: number, onLine: (line: string) => void) => RunningProcess) {
+function fakeLayer(
+  factory: (attempt: number, onLine: (line: string) => void) => RunningProcess,
+) {
   let attempt = 0;
   return {
     layer: ProcessRunnerLive((_executable, _args, onLine) =>
@@ -33,11 +36,40 @@ function fakeLayer(factory: (attempt: number, onLine: (line: string) => void) =>
   };
 }
 
-test("yt-dlp retry flags are disabled because Effect owns retries", () => {
+test("yt-dlp retry flags are disabled for lookups because Effect retries them", () => {
   const args = commonArgs(options);
   expect(args).toContain("--retries");
   expect(args[args.indexOf("--retries") + 1]).toBe("0");
   expect(args[args.indexOf("--extractor-retries") + 1]).toBe("0");
+});
+
+test("downloads keep yt-dlp's own retries because nothing retries them outside", () => {
+  const args = downloadArgs("https://example.com/video", options, "/tmp/nixi");
+  expect(args.filter((arg) => arg === "--retries")).toHaveLength(1);
+  expect(args[args.indexOf("--retries") + 1]).toBe("3");
+  expect(args[args.indexOf("--extractor-retries") + 1]).toBe("2");
+});
+
+test("each preview attempt runs yt-dlp with its retries disabled", async () => {
+  const seen: string[][] = [];
+  const layer = ProcessRunnerLive((_executable, args, onLine) => {
+    seen.push(args);
+    return {
+      done: Promise.resolve({ code: 0, stderr: "" }).then((result) => {
+        onLine('{"title":"Preview","formats":[]}');
+        return result;
+      }),
+      cancel: () => {},
+    };
+  });
+  await Effect.runPromise(
+    inspectVideoEffect("https://example.com/video", options).pipe(
+      Effect.provide(layer),
+    ),
+  );
+  expect(seen).toHaveLength(1);
+  expect(seen[0][seen[0].indexOf("--retries") + 1]).toBe("0");
+  expect(seen[0][seen[0].indexOf("--extractor-retries") + 1]).toBe("0");
 });
 
 test("Effect services inject a process runner and release it after preview", async () => {
@@ -67,7 +99,10 @@ test("Effect retry only repeats classified transient process failures", async ()
   const retryable = fakeLayer((attempt, onLine) => ({
     done:
       attempt < 3
-        ? Promise.resolve({ code: 1, stderr: "ERROR: temporary network failure\n" })
+        ? Promise.resolve({
+            code: 1,
+            stderr: "ERROR: temporary network failure\n",
+          })
         : Promise.resolve({
             code: 0,
             stderr: "",

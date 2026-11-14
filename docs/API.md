@@ -120,9 +120,28 @@ active job with the same URL and options prevents retry.
 
 ### `GET /api/jobs/:id/files/:index`
 
-Downloads a captured file. The path is checked again at request time and is
-opened with no-follow protection. A moved, symlinked, or missing file returns
-`404`.
+Downloads a captured file. The path is checked again at request time and the
+response streams the opened descriptor, never a re-resolved path. A moved,
+missing, symlinked, or hard-linked file returns `404`, as does a file whose
+folder changed while it was being opened.
+
+How the file is opened (`src/contained-files.ts`):
+
+- No symlink is accepted inside the capture folder. Folders above it may be
+  symlinks (for example `/tmp` or a download folder linked from your home)
+  only where no other user can replace them: every folder up to the link must
+  be owned by you or root and not writable by others, unless it is sticky.
+- On macOS the file is opened with `O_NOFOLLOW_ANY` on its symlink-free path,
+  so the kernel refuses the open if any folder became a symlink after the
+  check. On other systems `O_NOFOLLOW` protects the last component, and on
+  Linux `/proc/self/fd` confirms the descriptor's real location.
+- The descriptor must be a regular file with the checked device and inode
+  (`O_NONBLOCK` keeps a substituted FIFO from blocking the server), and it
+  must have a single hard link.
+
+Not covered: changes made by your own account or root, which can read the
+files directly anyway, and macOS ACLs that give other users write access
+despite the folder's mode bits.
 
 ### `POST /api/jobs/:id/reveal/:index`
 
@@ -137,10 +156,12 @@ title, uploader, site, thumbnail, duration, available heights, and playlist
 entry count. At most three previews/cookie checks run concurrently; the limit
 is checked before the body is read and again when the lookup starts, and extra
 requests receive `429` rather than waiting. The request timeout is 90 seconds
- total, including up to two Effect retries. nixi owns retrying: yt-dlp is invoked
-with `--retries 0 --extractor-retries 0`, each attempt is limited to 30 seconds,
-and only transient failures are retried; rate limits (429) and permanent failures
-are not. Disconnecting the request cancels yt-dlp. If nixi shuts down while a
+total, including up to two Effect retries. nixi owns preview retries: yt-dlp is
+invoked with `--retries 0 --extractor-retries 0`, each attempt is limited to 30
+seconds, and only transient failures are retried; rate limits (429) and
+permanent failures are not. Downloads have no outer retry, so they keep
+yt-dlp's own `--retries 3 --extractor-retries 2`. A missing yt-dlp returns
+`503`. Disconnecting the request cancels yt-dlp. If nixi shuts down while a
 preview is running, the preview is cancelled with `400`.
 
 ### `POST /api/cookies/check`
@@ -163,8 +184,9 @@ Reveals the configured yt-dlp executable in Finder. Returns `{ "ok": true }`.
 
 ### `PUT /api/settings`
 
-Validates and saves the complete settings object, then returns the saved
-settings. Changing `concurrency` affects future queue scheduling.
+Accepts any subset of the settings fields; missing fields keep their current
+values. Validates and saves the merged settings, then returns them. Changing
+`concurrency` affects future queue scheduling.
 
 ### `POST /api/open-folder`
 
@@ -177,24 +199,27 @@ Removes stopped history records while preserving active and queued jobs. Returns
 
 ## Status codes
 
-| Status | Meaning |
-| --- | --- |
-| `200` | Successful read or mutation |
-| `201` | Jobs were created |
-| `304` | ETag still matches |
-| `400` | Invalid JSON, validation failure, malformed path, Finder failure, cancelled request, or an operation error |
-| `403` | Non-loopback or foreign-origin request |
-| `404` | Unknown job (any method), file, route, or moved capture |
-| `429` | Preview/cookie concurrency limit |
-| `503` | Required media tools are unavailable, or nixi is shutting down |
+| Status | Meaning                                                                                                    |
+| ------ | ---------------------------------------------------------------------------------------------------------- |
+| `200`  | Successful read or mutation                                                                                |
+| `201`  | Jobs were created                                                                                          |
+| `304`  | ETag still matches                                                                                         |
+| `400`  | Invalid JSON, validation failure, malformed path, Finder failure, cancelled request, or an operation error |
+| `403`  | Non-loopback or foreign-origin request                                                                     |
+| `404`  | Unknown job (any method), file, route, or moved capture                                                    |
+| `429`  | Preview/cookie concurrency limit                                                                           |
+| `503`  | Required media tools are unavailable, nixi is still starting, or nixi is shutting down                     |
 
 The mapping lives in `src/http/errors.ts` (`statusOf`): typed `Forbidden`,
 `NotFound`, `TooManyRequests` and `ServiceUnavailable` errors map to their
 statuses; every other failure, including unexpected exceptions, is `400` with
 its message.
 
-On shutdown, open event streams are closed, running previews and cookie checks
-are cancelled, downloads are drained, and later requests receive `503`.
+On shutdown nixi first stops accepting new connections. Open connections are
+kept while the app shuts down: event streams end, running previews and cookie
+checks are cancelled (and answered), downloads are drained, and later
+requests on open connections receive `503`. Connections still open after a
+short drain period (2 seconds) are then dropped.
 
 The API is intentionally local and is not an authentication boundary for a
 hostile process already running on the Mac.

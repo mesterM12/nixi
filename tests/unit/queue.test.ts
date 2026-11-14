@@ -1,6 +1,9 @@
 import { afterEach, expect, test, vi } from "vitest";
 import {
+  closeSync,
   mkdtempSync,
+  readFileSync,
+  renameSync,
   rmSync,
   mkdirSync,
   symlinkSync,
@@ -91,6 +94,31 @@ test("file rejects symlinked capture directories and files", () => {
   mkdirSync(job.directory);
   symlinkSync(path, join(job.directory, "secret.mp4"));
   expect(() => q.file(job, 0)).toThrow(/symlink/);
+  rmSync(target, { recursive: true, force: true });
+});
+
+test("openFile refuses a capture folder swapped for a symlink after the check", () => {
+  const q = setup();
+  const job = q.add(["https://example.com/race"], opts).jobs[0];
+  const target = mkdtempSync(join(tmpdir(), "nixi-target-"));
+  writeFileSync(join(target, "clip.mp4"), "secret");
+  writeFileSync(join(job.directory, "clip.mp4"), "inside");
+  job.files = [
+    { path: join(job.directory, "clip.mp4"), name: "clip.mp4", size: 6 },
+  ];
+  const opened = q.openFile(job, 0);
+  expect(readFileSync(opened.fd, "utf8")).toBe("inside");
+  closeSync(opened.fd);
+  expect(() =>
+    q.openFile(job, 0, {
+      beforeOpen: () => {
+        renameSync(job.directory, `${job.directory}-moved`);
+        symlinkSync(target, job.directory, "dir");
+      },
+    }),
+  ).toThrow();
+  rmSync(job.directory);
+  renameSync(`${job.directory}-moved`, job.directory);
   rmSync(target, { recursive: true, force: true });
 });
 

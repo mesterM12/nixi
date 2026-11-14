@@ -6,15 +6,15 @@ Nixi has one local service and two clients. The browser and Raycast extension sh
 
 ## Stack
 
-| Layer             | Implementation                                                                 |
-| ----------------- | ------------------------------------------------------------------------------ |
-| Web               | React 19, Next.js 16 App Router, TypeScript, Tailwind 4, shadcn/ui and Radix   |
-| Service           | Node 26, standard Fetch handlers through `@hono/node-server`, built-in SQLite  |
+| Layer             | Implementation                                                                  |
+| ----------------- | ------------------------------------------------------------------------------- |
+| Web               | React 19, Next.js 16 App Router, TypeScript, Tailwind 4, shadcn/ui and Radix    |
+| Service           | Node 26, standard Fetch handlers through `@hono/node-server`, built-in SQLite   |
 | Process lifecycle | Effect 4 services, scoped processes, timeout, cancellation, retries and cleanup |
-| Download engine   | yt-dlp, ffmpeg and ffprobe                                                     |
-| Raycast           | TypeScript, React and the Raycast API                                          |
-| Tests             | Vitest, Testing Library, V8 coverage and Playwright Chromium                   |
-| Toolchain         | pnpm workspace dependencies; mise for runtimes, download tools and asset tools |
+| Download engine   | yt-dlp, ffmpeg and ffprobe                                                      |
+| Raycast           | TypeScript, React and the Raycast API                                           |
+| Tests             | Vitest, Testing Library, V8 coverage and Playwright Chromium                    |
+| Toolchain         | pnpm workspace dependencies; mise for runtimes, download tools and asset tools  |
 
 Next exports static files to `out/`; the download service serves them alongside the API. Production runs as one process. Effect stays on the server and out of the browser bundle. Effect 4.1.3 is used at side-effect boundaries: `Context.Service`/`Layer` provide dependencies, `Effect.gen`/`Effect.fn` compose programs, `Schedule` owns retry policy, and scoped effects own child-process cleanup. Legacy Promise APIs are kept only at Fetch/Hono and queue compatibility edges while migration proceeds.
 
@@ -46,21 +46,22 @@ The internal extension package remains named `grabby` to update existing install
 
 ## Project map
 
-| Path                     | Responsibility                                                  |
-| ------------------------ | --------------------------------------------------------------- |
-| `app/`                   | Next entry point, layout and visual styles                      |
-| `src/components/nixi/`   | Capture composer, collection, preferences and details           |
-| `src/app.ts`             | `createApp`: Fetch/Hono handler, request guard, runtime and shutdown |
+| Path                     | Responsibility                                                                                           |
+| ------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `app/`                   | Next entry point, layout and visual styles                                                               |
+| `src/components/nixi/`   | Capture composer, collection, preferences and details                                                    |
+| `src/app.ts`             | `createApp`: Fetch/Hono handler, request guard, runtime and shutdown                                     |
 | `src/http/`              | Effect HTTP routes, typed router, error-to-status table, Finder/media/lookup-limiter/SSE/static services |
-| `src/queue.ts`           | Queue ordering, deduplication, state and cancellation           |
-| `src/engine.ts`          | yt-dlp arguments, output parsing, process groups and Effect process boundary |
-| `src/media.ts`           | Codec checks, MP4 normalization and Original companions         |
-| `src/folders.ts`         | Daily folder indexes and legacy-folder migration helper         |
-| `src/store.ts`           | SQLite history and preferences                                  |
-| `src/browser-cookies.ts` | Browser profiles and actionable access errors                   |
-| `raycast/`               | Capture, Quick Capture, Extract Audio, Queue and Open Panel     |
-| `src/effect/services.ts` | Effect services and Layers for injected process execution and typed tool failures |
-| `tests/`                 | Unit, component, integration, native-decoder and browser checks |
+| `src/queue.ts`           | Queue ordering, deduplication, state and cancellation                                                    |
+| `src/engine.ts`          | yt-dlp arguments, output parsing, process groups and Effect process boundary                             |
+| `src/media.ts`           | Codec checks, MP4 normalization and Original companions                                                  |
+| `src/folders.ts`         | Daily folder indexes and legacy-folder migration helper                                                  |
+| `src/store.ts`           | SQLite history and preferences; unreadable rows are skipped and reported, never fatal                    |
+| `src/contained-files.ts` | Opening capture files without following swapped folders (threat model in the file)                       |
+| `src/browser-cookies.ts` | Browser profiles and actionable access errors                                                            |
+| `raycast/`               | Capture, Quick Capture, Extract Audio, Queue and Open Panel                                              |
+| `src/effect/services.ts` | Effect services and Layers for injected process execution and typed tool failures                        |
+| `tests/`                 | Unit, component, integration, native-decoder and browser checks                                          |
 
 ## Testing
 

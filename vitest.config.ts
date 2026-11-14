@@ -13,6 +13,7 @@ export default defineConfig({
         "src/engine.ts",
         "src/media.ts",
         "src/folders.ts",
+        "src/contained-files.ts",
         "src/browser-cookies.ts",
         "src/app.ts",
         "src/http/*.ts",

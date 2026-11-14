@@ -59,78 +59,93 @@ export type AppServices = {
 /** Maximum concurrent previews and cookie checks. */
 export const lookupLimit = 3;
 
+/**
+ * Releases what a failed `createApp` had already acquired. Construction is
+ * synchronous and the queue never started, so no job fiber can still write to
+ * the store: it is closed immediately. The queue's executor scope and the
+ * runtime's layer scope are released asynchronously; their failures are
+ * consumed so cleanup can never become an unhandled rejection.
+ */
+function rollbackStartup(resources: {
+  readonly store: { close(): void };
+  readonly queue?: Queue;
+  readonly runtime?: ManagedRuntime.ManagedRuntime<any, any>;
+}): Promise<void> {
+  const pending: Promise<unknown>[] = [];
+  const attempt = (release: () => Promise<unknown> | void) => {
+    try {
+      const result = release();
+      if (result) pending.push(result);
+    } catch (error) {
+      pending.push(Promise.reject(error));
+    }
+  };
+  if (resources.queue) attempt(() => resources.queue!.shutdown());
+  if (resources.runtime) attempt(() => resources.runtime!.dispose());
+  attempt(() => resources.store.close());
+  return Promise.allSettled(pending).then(() => undefined);
+}
+
 export function createApp(
   store = new Store(),
   webDir = join(root, "out"),
   services: AppServices = {},
 ) {
-  const queue = new Queue(store);
-  // Construction owns the queue and store until the returned app takes over.
-  // Keep that ownership explicit so a synchronous migration/layer failure does
-  // not leave the queue's executor resources (or the database) open.
+  // Construction owns the store, queue and runtime until the returned app
+  // takes over; a failure at any step releases whatever already exists.
+  let queue: Queue | undefined;
   let runtime: ManagedRuntime.ManagedRuntime<any, never> | undefined;
   let snapshot!: () => Snapshot;
-  const rollback = () => {
-    // createApp is intentionally synchronous, so it cannot await rollback. The
-    // queue owns asynchronous executor shutdown; retain that ownership until
-    // it settles, close the store afterward, and consume failures so startup
-    // errors never turn cleanup into an unhandled rejection.
-    const cleanup = queue.shutdown().then(
-      () => store.close(),
-      (error) => {
-        store.close();
-        throw error;
-      },
-    );
-    cleanup.catch(() => undefined);
-    runtime = undefined;
-  };
   try {
+    queue = new Queue(store);
+    const owned = queue;
     // Legacy folder migration is deliberately synchronous and happens before
     // the server starts queue processing. A failure aborts app construction, so
     // no download can begin with partially migrated history.
-    migrateCaptureFolders(queue.jobs, (job) => queue.store.save(job));
+    migrateCaptureFolders(owned.jobs, (job) => owned.store.save(job));
     const dependencies = {
-    ytDlp: dependency(toolPaths.ytDlp, "--version"),
-    ffmpeg: dependency(toolPaths.ffmpeg, "-version"),
-    ffprobe: dependency(toolPaths.ffprobe, "-version"),
-    runtime: dependency(toolPaths.runtime, "--version"),
-  };
-  snapshot = (): Snapshot => ({
-    jobs: queue.jobs,
-    settings: queue.settings,
-    system: {
-      ...dependencies,
-      ready: Boolean(
-        dependencies.ytDlp.version &&
-        dependencies.ffmpeg.version &&
-        dependencies.ffprobe.version,
-      ),
-      active: queue.active,
-      queued: queue.queued,
-      progress: queue.progress,
-    },
-  });
-  const state = Layer.succeed(
-    AppState,
-    AppState.of({ queue, snapshot, epoch: crypto.randomUUID() }),
-  );
+      ytDlp: dependency(toolPaths.ytDlp, "--version"),
+      ffmpeg: dependency(toolPaths.ffmpeg, "-version"),
+      ffprobe: dependency(toolPaths.ffprobe, "-version"),
+      runtime: dependency(toolPaths.runtime, "--version"),
+    };
+    snapshot = (): Snapshot => ({
+      jobs: owned.jobs,
+      settings: owned.settings,
+      system: {
+        ...dependencies,
+        ready: Boolean(
+          dependencies.ytDlp.version &&
+          dependencies.ffmpeg.version &&
+          dependencies.ffprobe.version,
+        ),
+        active: owned.active,
+        queued: owned.queued,
+        progress: owned.progress,
+      },
+    });
+    const state = Layer.succeed(
+      AppState,
+      AppState.of({ queue: owned, snapshot, epoch: crypto.randomUUID() }),
+    );
     runtime = ManagedRuntime.make(
-    Layer.mergeAll(
-      EventStreams.layer,
-      StaticAssets.layer(webDir),
-      services.finder ?? Finder.layer,
-      services.media ?? MediaLookup.layer,
-      services.lookupLimiter ?? LookupLimiter.layer(lookupLimit),
-    ).pipe(Layer.provideMerge(state)),
-  );
-  // All layers are synchronous: build now so construction errors surface
-  // from createApp, as before, rather than on the first request.
+      Layer.mergeAll(
+        EventStreams.layer,
+        StaticAssets.layer(webDir),
+        services.finder ?? Finder.layer,
+        services.media ?? MediaLookup.layer,
+        services.lookupLimiter ?? LookupLimiter.layer(lookupLimit),
+      ).pipe(Layer.provideMerge(state)),
+    );
+    // All layers are synchronous: build now so construction errors surface
+    // from createApp, as before, rather than on the first request.
     runtime.runSync(Effect.void);
   } catch (error) {
-    rollback();
+    void rollbackStartup({ store, queue, runtime });
     throw error;
   }
+  const queueOwned = queue;
+  const runtimeOwned = runtime;
 
   const developmentOrigin =
     process.env.NODE_ENV === "development"
@@ -154,6 +169,7 @@ export function createApp(
     }).pipe(Effect.catch((error) => Effect.succeed(errorResponse(error))));
 
   let stopped = false;
+  let stopping: Promise<void> | undefined;
   /**
    * Fetch-compatible handler for `@hono/node-server`. Each request runs as
    * its own fiber; aborting `request.signal` (client disconnect) interrupts
@@ -161,29 +177,45 @@ export function createApp(
    */
   const fetch = async (request: Request): Promise<Response> => {
     if (stopped) return json({ error: "nixi is stopping." }, 503);
-    const exit = await runtime!.runPromiseExit(handle(request), {
+    const exit = await runtimeOwned.runPromiseExit(handle(request), {
       signal: request.signal,
     });
     return Exit.isSuccess(exit) ? exit.value : causeResponse(exit.cause);
   };
-  return {
-    fetch,
-    queue,
-    snapshot,
-    async shutdown() {
-      if (stopped) return;
-      stopped = true;
-      // Close SSE streams and cancel lookups first so clients see them end,
-      // then drain downloads, then release the store and remaining layers.
-      await runtime!.runPromise(
+  /** Each step runs even if an earlier one fails; the first failure is
+   * reported once everything has been released. */
+  const stop = async () => {
+    const failures: unknown[] = [];
+    const step = async (release: () => Promise<unknown> | unknown) => {
+      try {
+        await release();
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+    // Close SSE streams and cancel lookups first so clients see them end,
+    // then drain downloads, then release the store and remaining layers.
+    await step(() =>
+      runtimeOwned.runPromise(
         Effect.all([
           EventStreams.use((streams) => streams.closeAll),
           LookupLimiter.use((limiter) => limiter.shutdown),
         ]),
-      );
-      await queue.shutdown();
-      store.close();
-      await runtime!.dispose();
+      ),
+    );
+    await step(() => queueOwned.shutdown());
+    await step(() => store.close());
+    await step(() => runtimeOwned.dispose());
+    if (failures.length) throw failures[0];
+  };
+  return {
+    fetch,
+    queue: queueOwned,
+    snapshot,
+    /** Idempotent: concurrent and repeated calls share one shutdown. */
+    shutdown(): Promise<void> {
+      stopped = true;
+      return (stopping ??= stop());
     },
   };
 }

@@ -1,4 +1,13 @@
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
@@ -405,4 +414,45 @@ test("SSE streams send the current revision and end when the request aborts", as
   controller.abort();
   expect(await reader.read()).toMatchObject({ done: true });
   expect(nixi.queue.subscriberCount).toBe(0);
+});
+
+test("files are streamed from the capture folder; links and swapped folders are 404", async () => {
+  const nixi = app();
+  const root = mkdtempSync(join(tmpdir(), "nixi-http-files-"));
+  try {
+    nixi.queue.updateSettings({ ...nixi.queue.settings, downloadDir: root });
+    const job = nixi.queue.add(
+      ["https://example.test/files"],
+      nixi.queue.settings,
+    ).jobs[0];
+    nixi.queue.cancel(job.id);
+    const outside = mkdtempSync(join(root, "outside-"));
+    writeFileSync(join(outside, "clip.mp4"), "SECRET");
+    mkdirSync(join(job.directory, "sub"));
+    writeFileSync(join(job.directory, "sub", "clip.mp4"), "inside");
+    linkSync(join(outside, "clip.mp4"), join(job.directory, "linked.mp4"));
+    job.files = [
+      {
+        path: join(job.directory, "sub", "clip.mp4"),
+        name: "clip.mp4",
+        size: 6,
+      },
+      { path: join(job.directory, "linked.mp4"), name: "linked.mp4", size: 6 },
+    ];
+    const served = await nixi.fetch(request(`/api/jobs/${job.id}/files/0`));
+    expect(served.status).toBe(200);
+    expect(served.headers.get("content-disposition")).toContain("clip.mp4");
+    expect(await served.text()).toBe("inside");
+
+    const hardLinked = await nixi.fetch(request(`/api/jobs/${job.id}/files/1`));
+    expect(hardLinked.status).toBe(404);
+
+    renameSync(join(job.directory, "sub"), join(job.directory, "sub-moved"));
+    symlinkSync(outside, join(job.directory, "sub"));
+    const swapped = await nixi.fetch(request(`/api/jobs/${job.id}/files/0`));
+    expect(swapped.status).toBe(404);
+    expect(await swapped.text()).not.toContain("SECRET");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

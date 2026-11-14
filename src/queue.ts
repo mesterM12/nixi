@@ -1,13 +1,5 @@
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  statSync,
-} from "node:fs";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { mkdirSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import {
   Cause,
   Context,
@@ -19,6 +11,12 @@ import {
   Semaphore,
   type Fiber,
 } from "effect";
+import {
+  inspectContainedFile,
+  openContainedFile,
+  resolveCaptureDirectory,
+  type OpenHooks,
+} from "./contained-files";
 import { explainError, FILE, META, PROGRESS } from "./engine";
 import { createCaptureDirectory } from "./folders";
 import type { StorePort } from "./store";
@@ -303,28 +301,10 @@ export class Queue {
       )
         this.remove(job.id);
   }
+  /** Checks that `path` is a regular file inside the job's capture folder,
+   * reached without symlinks (see `contained-files.ts` for the threat model). */
   private validateFilePath(job: Job, path: string) {
-    // Do not follow a capture directory or any path component supplied by the
-    // persisted job. realpath() alone would turn a symlink into an apparently
-    // safe path and would make the check-and-use sequence racy.
-    const directory = lstatSync(job.directory);
-    if (directory.isSymbolicLink() || !directory.isDirectory())
-      throw new Error("This capture folder is not a real directory.");
-    const rel = relative(job.directory, path);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel))
-      throw new Error("This file is outside the download folder.");
-    let current = job.directory;
-    const parts = rel.split(sep);
-    for (const [index, part] of parts.entries()) {
-      current = join(current, part);
-      const entry = lstatSync(current);
-      if (entry.isSymbolicLink())
-        throw new Error("This file or its folder is a symlink.");
-      if (index < parts.length - 1 && !entry.isDirectory())
-        throw new Error("This file is outside the download folder.");
-    }
-    if (!lstatSync(path).isFile())
-      throw new Error("This file is outside the download folder.");
+    return inspectContainedFile(job.directory, path);
   }
   file(job: Job, index: number) {
     const file = job.files[index];
@@ -332,20 +312,17 @@ export class Queue {
     this.validateFilePath(job, file.path);
     return { ...file, path: file.path };
   }
-  /** Open a validated capture file, protecting the final path component from
-   * being swapped for a symlink between validation and open(). */
-  openFile(job: Job, index: number) {
-    const file = this.file(job, index);
-    let fd: number | undefined;
-    try {
-      fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      if (!fstatSync(fd).isFile())
-        throw new Error("This is not a regular file.");
-      return { ...file, fd };
-    } catch (error) {
-      if (fd !== undefined) closeSync(fd);
-      throw error;
-    }
+  /**
+   * Opens a capture file for reading. The descriptor is verified to be the
+   * checked regular file, and on macOS the kernel refuses the open if any
+   * folder on its symlink-free path was swapped for a symlink in between.
+   * The caller owns (and must close) `fd`.
+   */
+  openFile(job: Job, index: number, hooks?: OpenHooks) {
+    const file = job.files[index];
+    if (!file) throw new Error("File not found.");
+    const opened = openContainedFile(job.directory, file.path, hooks);
+    return { ...file, path: opened.path, fd: opened.fd, size: opened.size };
   }
   private pump() {
     if (this.stopping || !this.started) return;
@@ -409,9 +386,7 @@ export class Queue {
       const onLine = (line: string) => this.line(job, line);
       yield* attempt(() => {
         mkdirSync(job.directory, { recursive: true });
-        const directory = lstatSync(job.directory);
-        if (directory.isSymbolicLink() || !directory.isDirectory())
-          throw new Error("This capture folder is not a real directory.");
+        resolveCaptureDirectory(job.directory);
       });
       const result = yield* executor.download(job, onLine);
       if (job.status === "cancelled") return;
