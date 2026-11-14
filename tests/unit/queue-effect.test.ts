@@ -475,6 +475,146 @@ test("queue child-process protocol decodes metadata and progress safely", async 
   expect(job.status).toBe("downloading");
 });
 
+test("store failures while reading child output are recorded, not thrown", async () => {
+  const { spawned, executor } = liveExecutor("/fake/yt-dlp");
+  const store = new Store(":memory:");
+  let broken = false;
+  const flaky = Object.assign(Object.create(store), {
+    save(job: Job) {
+      if (broken) throw new Error("SQLITE_FULL: database or disk is full");
+      store.save(job);
+    },
+  }) as Store;
+  const queue = new Queue(flaky, { executor });
+  queue.updateSettings({ ...queue.settings, downloadDir: tempDir() });
+  cleanups.push(async () => {
+    broken = false;
+    await queue.shutdown();
+    store.close();
+  });
+  const job = queue.add(urls("full-disk"), audio).jobs[0];
+  queue.start();
+  await tick();
+  broken = true;
+  const path = join(job.directory, "clip.webm");
+  writeFileSync(path, "media");
+  const lines = [
+    `${META}${JSON.stringify("Title")}\t${JSON.stringify("Site")}\tNA`,
+    `${PROGRESS}${JSON.stringify({ status: "downloading", downloaded_bytes: 1, total_bytes: 4 })}`,
+    `${FILE}${JSON.stringify(path)}`,
+    `${META}not json`,
+  ];
+  for (const line of lines) expect(() => spawned[0].onLine(line)).not.toThrow();
+  // Valid messages still update the job in memory.
+  expect(job.title).toBe("Title");
+  expect(job.progress).toBe(25);
+  expect(job.files.map((file) => file.path)).toEqual([path]);
+  expect(job.logs).toContain(
+    "Unable to save download state: SQLITE_FULL: database or disk is full",
+  );
+  // A store failure is not reported as a protocol error.
+  expect(job.logs.match(/Invalid META message/g)).toHaveLength(1);
+  expect(job.logs).not.toMatch(/Invalid (PROGRESS|FILE) message/);
+
+  // Once the store recovers, the next save persists the current state.
+  broken = false;
+  spawned[0].finish({ code: 0, stderr: "" });
+  await tick();
+  const persisted = store.jobs()[0];
+  expect(persisted.status).toBe("completed");
+  expect(persisted.title).toBe("Title");
+  expect(persisted.logs).toContain("Unable to save download state");
+});
+
+test("metadata the queue saves is readable after a reload", async () => {
+  const { spawned, executor } = liveExecutor("/fake/yt-dlp");
+  const { queue, store } = setup(executor);
+  const job = queue.add(urls("round-trip"), audio).jobs[0];
+  queue.start();
+  await tick();
+  spawned[0].onLine(
+    `${META}${JSON.stringify("Clip")}\t${JSON.stringify("Site")}\t${JSON.stringify("https://user:token@cdn.example.com/t.jpg")}`,
+  );
+  // Credentials are rejected by the same rule the loader applies.
+  expect(job.thumbnail).toBeNull();
+  spawned[0].onLine(
+    `${META}${JSON.stringify("Clip")}\t${JSON.stringify("Site")}\t${JSON.stringify("https://cdn.example.com/t.jpg")}`,
+  );
+  const path = join(job.directory, "clip (1).webm");
+  writeFileSync(path, "media");
+  spawned[0].onLine(`${FILE}${JSON.stringify(path)}`);
+  spawned[0].onLine(
+    `${PROGRESS}${JSON.stringify({ status: "finished", downloaded_bytes: 5, total_bytes: 5 })}`,
+  );
+  spawned[0].finish({ code: 0, stderr: "" });
+  await tick();
+  expect(job.status).toBe("completed");
+  expect(store.jobs()).toEqual([JSON.parse(JSON.stringify(job))]);
+  expect(store.invalidRows).toEqual([]);
+});
+
+test("legacy rows with an unreadable thumbnail stay in history", () => {
+  const store = new Store(":memory:");
+  cleanups.push(() => store.close());
+  const now = "2026-01-01T00:00:00.000Z";
+  store.save({
+    id: "legacy",
+    url: "https://example.com/legacy",
+    title: "legacy",
+    site: "example.com",
+    thumbnail: "https://user:token@cdn.example.com/t.jpg",
+    status: "completed",
+    options: audio,
+    directory: tempDir(),
+    progress: 100,
+    speed: null,
+    eta: null,
+    files: [],
+    error: null,
+    logs: "",
+    createdAt: now,
+    updatedAt: now,
+  });
+  expect(store.jobs().map((job) => [job.id, job.thumbnail])).toEqual([
+    ["legacy", null],
+  ]);
+  expect(store.invalidRows).toEqual([]);
+});
+
+test("progress errors decode, and malformed-line diagnostics are throttled", async () => {
+  const { spawned, executor } = liveExecutor("/fake/yt-dlp");
+  let now = Date.parse("2026-01-01T00:00:00.000Z");
+  const store = new Store(":memory:");
+  const save = vi.spyOn(store, "save");
+  const queue = new Queue(store, { executor, time: { now: () => now } });
+  queue.updateSettings({ ...queue.settings, downloadDir: tempDir() });
+  cleanups.push(async () => {
+    await queue.shutdown();
+    store.close();
+  });
+  const job = queue.add(urls("noisy"), audio).jobs[0];
+  queue.start();
+  await tick();
+
+  spawned[0].onLine(`${PROGRESS}${JSON.stringify({ status: "error" })}`);
+  expect(job.logs).not.toContain("Invalid PROGRESS message");
+  expect(job.status).toBe("downloading");
+
+  save.mockClear();
+  for (let i = 0; i < 50; i++) spawned[0].onLine(`${PROGRESS}{bad`);
+  // Every diagnostic is kept in memory, but only the first is saved.
+  expect(job.logs.match(/Invalid PROGRESS message/g)).toHaveLength(50);
+  expect(save).toHaveBeenCalledTimes(1);
+  spawned[0].onLine(`${META}{bad`);
+  expect(save).toHaveBeenCalledTimes(2);
+  now += 1000;
+  spawned[0].onLine(`${PROGRESS}{bad`);
+  expect(save).toHaveBeenCalledTimes(3);
+  expect(store.jobs()[0].logs.match(/Invalid PROGRESS message/g)).toHaveLength(
+    51,
+  );
+});
+
 test("the default executor reports missing tools as job failures", async () => {
   const missing = liveExecutor(null);
   const first = setup(missing.executor).queue;

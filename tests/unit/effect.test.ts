@@ -4,6 +4,7 @@ import {
   commonArgs,
   downloadArgs,
   inspectVideoEffect,
+  parseInfo,
   type RunningProcess,
 } from "../../src/engine";
 import {
@@ -93,6 +94,30 @@ test("Effect services inject a process runner and release it after preview", asy
 
   expect(result.title).toBe("Injected preview");
   expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+test("previews decode only the first JSON line, as parseInfo does, and accept null formats", async () => {
+  const lines = [
+    '{"title":"First","extractor_key":"Site","formats":null}',
+    '{"title":"Second", this line is not valid JSON',
+  ];
+  const { layer } = fakeLayer((_attempt, onLine) => ({
+    done: Promise.resolve({ code: 0, stderr: "" }).then((result) => {
+      for (const line of lines) onLine(line);
+      return result;
+    }),
+    cancel: vi.fn(),
+  }));
+  const preview = await Effect.runPromise(
+    inspectVideoEffect("https://example.com/video", options).pipe(
+      Effect.provide(layer),
+    ),
+  );
+  expect(preview).toMatchObject({ title: "First", site: "Site", heights: [] });
+  expect(parseInfo(lines.join("\n"))).toEqual(preview);
+  expect(
+    parseInfo('{"title":"Playlist","entries":[{"formats":null}]}'),
+  ).toMatchObject({ title: "Playlist", heights: [], entries: 1 });
 });
 
 test("Effect retry only repeats classified transient process failures", async () => {

@@ -324,7 +324,61 @@ describe("JobStore service", () => {
     const port = await Effect.runPromise(
       storePort.pipe(Effect.provide(asyncStore)),
     );
-    expect(() => port.jobs()).toThrow();
+    const failure = (call: () => unknown) => {
+      try {
+        call();
+      } catch (error) {
+        return error;
+      }
+      throw new Error("expected the storePort call to throw");
+    };
+    const calls: [string, () => unknown][] = [
+      ["jobs", () => port.jobs()],
+      ["save", () => port.save(job("a", "2025-01-01T00:00:00.000Z"))],
+      ["remove", () => port.remove("a")],
+      ["settings", () => port.settings()],
+      ["saveSettings", () => port.saveSettings(defaultSettings())],
+    ];
+    for (const [operation, call] of calls) {
+      const error = failure(call);
+      expect(error).toBeInstanceOf(StoreError);
+      expect(error).toMatchObject({
+        _tag: "StoreError",
+        operation,
+        message: `JobStore.${operation} must complete synchronously when used through storePort.`,
+      });
+      expect((error as StoreError).cause).toMatchObject({
+        _tag: "AsyncFiberError",
+      });
+    }
+  });
+
+  test("storePort keeps a store's own StoreError", async () => {
+    const failing = Layer.succeed(
+      JobStore,
+      JobStore.of({
+        jobs: Effect.fail(
+          new StoreError({
+            operation: "jobs",
+            message: "disk I/O error",
+            cause: null,
+          }),
+        ),
+        save: () => Effect.void,
+        remove: () => Effect.void,
+        settings: Effect.succeed(defaultSettings()),
+        saveSettings: () => Effect.void,
+      }),
+    );
+    const port = await Effect.runPromise(
+      storePort.pipe(Effect.provide(failing)),
+    );
+    expect(() => port.jobs()).toThrow(
+      expect.objectContaining({
+        _tag: "StoreError",
+        message: "disk I/O error",
+      }),
+    );
   });
 
   test("storePort exposes a JobStore layer to synchronous callers", async () => {

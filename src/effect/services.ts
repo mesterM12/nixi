@@ -1,4 +1,4 @@
-import { Context, Duration, Effect, Layer, Schema } from "effect";
+import { Context, Duration, Effect, Layer, Option, Schema } from "effect";
 
 export type ProcessResult = {
   readonly code: number;
@@ -111,7 +111,22 @@ export const stopProcess = (
       return settlementOf(process);
     }),
     timeout,
-  ).pipe(Effect.ignore);
+  ).pipe(
+    Effect.flatMap((settled) =>
+      Option.isNone(settled)
+        ? // Not a failure (see above), but a child that may still be running
+          // must not disappear silently.
+          Effect.logWarning(
+            "A process did not exit within its cleanup timeout",
+          ).pipe(
+            Effect.annotateLogs({
+              timeout: Duration.format(Duration.fromInputUnsafe(timeout)),
+            }),
+          )
+        : Effect.void,
+    ),
+    Effect.ignore,
+  );
 
 /**
  * Starts a process and owns it for the duration of `use`. Starting happens in

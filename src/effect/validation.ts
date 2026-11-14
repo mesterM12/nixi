@@ -43,25 +43,41 @@ const AbsolutePath = Schema.String.check(
   ),
 );
 
+/** Whether `value` is an HTTP(S) URL with a host and no embedded
+ * credentials. Exported so writers (the queue's META handler) and the
+ * persisted-job loader apply exactly the same rule. */
+export const isHttpUrl = (value: string): boolean => {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.hostname.length > 0 &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+};
+
 /** Values crossing the SQLite JSON persistence boundary need more than
  * primitive type checks: malformed URLs and dates are not useful history,
  * and non-finite progress values can poison queue/UI calculations. */
 const HttpUrl = Schema.String.check(
-  Schema.makeFilter(
-    (value: string) => {
-      try {
-        const url = new URL(value);
-        return (
-          (url.protocol === "http:" || url.protocol === "https:") &&
-          url.hostname.length > 0 &&
-          !url.username &&
-          !url.password
-        );
-      } catch {
-        return false;
-      }
-    },
-    { expected: "an HTTP(S) URL" },
+  Schema.makeFilter(isHttpUrl, { expected: "an HTTP(S) URL" }),
+);
+
+/** A thumbnail is optional display data. A stored value that is not an
+ * acceptable HTTP(S) URL (for example one written by an older version) is
+ * read as `null` instead of hiding the whole download from history. */
+const PersistedThumbnail = Schema.NullOr(Schema.String).pipe(
+  Schema.decodeTo(
+    Schema.NullOr(HttpUrl),
+    SchemaTransformation.transform({
+      decode: (value: string | null) =>
+        value !== null && isHttpUrl(value) ? value : null,
+      encode: (value: string | null) => value,
+    }),
   ),
 );
 
@@ -146,7 +162,7 @@ export const PersistedJob = Schema.Struct({
   url: HttpUrl,
   title: Schema.String,
   site: Schema.String,
-  thumbnail: Schema.NullOr(HttpUrl),
+  thumbnail: PersistedThumbnail,
   status: JobStatus,
   options: PersistedOptions,
   directory: AbsolutePath,

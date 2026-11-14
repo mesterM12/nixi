@@ -131,20 +131,41 @@ const makeMemory = Effect.fnUntraced(function* (seed: {
   });
 });
 
+/** Runs one store operation synchronously for `storePort`. Store failures
+ * keep their `StoreError`; anything else (notably the `AsyncFiberError` that
+ * `Effect.runSync` throws for an asynchronous implementation) is reported as
+ * a `StoreError` for the operation, so callers see one error type. */
+const runPortSync = <A>(
+  operation: string,
+  effect: Effect.Effect<A, StoreError>,
+): A => {
+  try {
+    return Effect.runSync(effect);
+  } catch (cause) {
+    if (cause instanceof StoreError) throw cause;
+    throw new StoreError({
+      operation,
+      message: `JobStore.${operation} must complete synchronously when used through storePort.`,
+      cause,
+    });
+  }
+};
+
 /**
  * Synchronous view of the `JobStore` in context, for imperative callers such
  * as `Queue` (once it accepts a `StorePort`). This is an intentional
  * compatibility boundary: the operations must be synchronous Effects. A
  * service implementation that performs asynchronous work is not supported by
- * this adapter and fails when the returned method is called (via
- * `Effect.runSync`). `close()` is a no-op: the layer scope owns lifetime.
+ * this adapter: the returned method throws a `StoreError` when called.
+ * `close()` is a no-op: the layer scope owns lifetime.
  */
 export const storePort: Effect.Effect<StorePort, never, JobStore> =
   JobStore.useSync((service) => ({
-    jobs: () => Effect.runSync(service.jobs),
-    save: (job) => Effect.runSync(service.save(job)),
-    remove: (id) => Effect.runSync(service.remove(id)),
-    settings: () => Effect.runSync(service.settings),
-    saveSettings: (value) => Effect.runSync(service.saveSettings(value)),
+    jobs: () => runPortSync("jobs", service.jobs),
+    save: (job) => runPortSync("save", service.save(job)),
+    remove: (id) => runPortSync("remove", service.remove(id)),
+    settings: () => runPortSync("settings", service.settings),
+    saveSettings: (value) =>
+      runPortSync("saveSettings", service.saveSettings(value)),
     close: () => {},
   }));

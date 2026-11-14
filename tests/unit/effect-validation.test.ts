@@ -165,8 +165,7 @@ describe("persisted semantic schemas", () => {
   test.each([
     ["url", "ftp://example.com/video"],
     ["url", "https://user:password@example.com/video"],
-    ["thumbnail", "javascript:alert(1)"],
-    ["thumbnail", "not a URL"],
+    ["thumbnail", 42],
     ["createdAt", "2026-02-30T03:04:05.000Z"],
     ["updatedAt", "2026-01-02"],
     ["progress", -1],
@@ -180,6 +179,16 @@ describe("persisted semantic schemas", () => {
     expect(() =>
       Schema.decodeUnknownSync(PersistedJob)({ ...persisted, [field]: value }),
     ).toThrow();
+  });
+
+  test.each([
+    "javascript:alert(1)",
+    "not a URL",
+    "https://user:token@cdn.example.com/t.jpg",
+  ])("reads an unusable persisted thumbnail %j as null", (thumbnail) => {
+    expect(
+      Schema.decodeUnknownSync(PersistedJob)({ ...persisted, thumbnail }),
+    ).toEqual({ ...persisted, thumbnail: null });
   });
 
   test.each([

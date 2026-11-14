@@ -23,6 +23,7 @@ import { createCaptureDirectory } from "./folders";
 import type { StorePort } from "./store";
 import { JobExecutor, type JobExecutorService } from "./effect/job-executor";
 import { JobStore, storePort } from "./effect/job-store";
+import { DownloadFile, isHttpUrl } from "./effect/validation";
 import { optionsKey } from "./lib/library";
 import type { Job, Options, Settings } from "./types";
 
@@ -73,7 +74,9 @@ const ProgressNumber = Schema.NullOr(
   Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
 );
 export const ProgressMessage = Schema.Struct({
-  status: Schema.optional(Schema.Literals(["downloading", "finished"])),
+  // yt-dlp reports "downloading", "finished" and "error"; only "finished"
+  // changes the job's state, so any status string is accepted.
+  status: Schema.optional(Schema.NullOr(Schema.String)),
   total_bytes: Schema.optional(ProgressNumber),
   total_bytes_estimate: Schema.optional(ProgressNumber),
   downloaded_bytes: Schema.optional(ProgressNumber),
@@ -83,6 +86,12 @@ export const ProgressMessage = Schema.Struct({
 export const FileMessage = Schema.String;
 
 type MetaValue = typeof MetaMessage.Type;
+type ProtocolType = "META" | "PROGRESS" | "FILE";
+
+/** Minimum interval between persisted diagnostics for one job and message
+ * type, so a tool printing malformed lines in a loop cannot flood SQLite. */
+const DIAGNOSTIC_SAVE_INTERVAL = 1000;
+const LOG_LIMIT = 16_000;
 type ProgressValue = typeof ProgressMessage.Type;
 
 const decodeJson = <S extends Schema.ConstraintDecoder<unknown>>(
@@ -139,6 +148,7 @@ export class Queue {
   settings: Settings;
   private running = new Map<string, Fiber.Fiber<unknown, unknown>>();
   private writes = new Map<string, number>();
+  private diagnostics = new Map<string, number>();
   private stopping = false;
   private started = false;
   private pumping = false;
@@ -213,7 +223,12 @@ export class Queue {
     } catch (error) {
       // A constructor cannot be returned to createApp for rollback. Close the
       // scope here so a failure after executor acquisition cannot leak it.
-      Effect.runSync(Scope.close(this.scope, Exit.fail(error)));
+      // Closing is best effort: the construction error is what callers need.
+      try {
+        Effect.runSync(Scope.close(this.scope, Exit.fail(error)));
+      } catch {
+        // Ignored so it cannot mask `error`.
+      }
       throw error;
     }
   }
@@ -371,6 +386,7 @@ export class Queue {
     this.store.remove(id);
     this.jobs = this.jobs.filter((j) => j.id !== id);
     this.writes.delete(id);
+    this.forgetDiagnostics(id);
     this.byId.delete(id);
     this.changed();
   }
@@ -545,75 +561,123 @@ export class Queue {
     if (this.running.get(job.id) === fiber) this.running.delete(job.id);
     this.releaseKey(job);
     this.writes.delete(job.id);
+    this.forgetDiagnostics(job.id);
+  }
+  private appendLog(job: Job, text: string) {
+    job.logs = `${job.logs}\n${text}`.slice(-LOG_LIMIT);
+  }
+  private forgetDiagnostics(id: string) {
+    for (const type of ["META", "PROGRESS", "FILE"] as const)
+      this.diagnostics.delete(`${id}\t${type}`);
+  }
+  /**
+   * Saves from inside a child's output listener. That listener runs on the
+   * process's stream, so a store failure (SQLITE_FULL, a busy database, an
+   * I/O error) must be recorded on the job rather than thrown: an exception
+   * there would escape the stream and stop nixi. The job's in-memory state
+   * stays current, and the next successful save persists it.
+   */
+  private saveFromOutput(job: Job) {
+    try {
+      this.save(job);
+    } catch (error) {
+      this.appendLog(
+        job,
+        `Unable to save download state: ${messageOf(error, String(error))}`,
+      );
+      this.changed();
+    }
+  }
+  /** Decodes one protocol line and applies it to `job`. Throws, before
+   * changing anything, when the message is malformed. Returns whether the
+   * change must be saved now or may be throttled. */
+  private apply(job: Job, type: ProtocolType, line: string) {
+    if (type === "META") {
+      const [title, site, thumbnail] = Effect.runSync(
+        decodeMeta(line.slice(META.length)),
+      );
+      if (typeof title === "string") job.title = title;
+      if (typeof site === "string") job.site = site;
+      // The same rule the persisted-job loader applies, so a saved thumbnail
+      // is always one that can be read back.
+      if (typeof thumbnail === "string" && isHttpUrl(thumbnail))
+        job.thumbnail = thumbnail;
+      job.status = "downloading";
+      job.progress = 0;
+      return "now" as const;
+    }
+    if (type === "PROGRESS") {
+      const p: ProgressValue = Effect.runSync(
+        decodeJson(ProgressMessage, line.slice(PROGRESS.length)),
+      );
+      const total = Number(p.total_bytes || p.total_bytes_estimate);
+      const downloaded = Number(p.downloaded_bytes);
+      job.progress =
+        total > 0 && Number.isFinite(downloaded)
+          ? Math.min(100, Math.max(0, (downloaded / total) * 100))
+          : 0;
+      job.speed = typeof p.speed === "number" && p.speed > 0 ? p.speed : null;
+      job.eta = typeof p.eta === "number" && p.eta >= 0 ? p.eta : null;
+      job.status = p.status === "finished" ? "processing" : "downloading";
+      return "throttled" as const;
+    }
+    const path: string = Effect.runSync(
+      decodeJson(FileMessage, line.slice(FILE.length)),
+    );
+    this.validateFilePath(job, path);
+    // Validate with the persisted schema so a saved file entry can always be
+    // read back (Store.jobs() skips rows that fail it).
+    const file = Effect.runSync(
+      Effect.fromResult(
+        Schema.decodeUnknownResult(DownloadFile)({
+          path,
+          name: basename(path),
+          size: statSync(path).size,
+        }),
+      ),
+    );
+    if (!job.files.some((f) => f.path === path)) job.files.push({ ...file });
+    return "now" as const;
   }
   private line(job: Job, line: string) {
     if (job.status === "cancelled") return;
-    const protocol = line.startsWith(META)
-      ? ([META, "META"] as const)
+    const type: ProtocolType | undefined = line.startsWith(META)
+      ? "META"
       : line.startsWith(PROGRESS)
-        ? ([PROGRESS, "PROGRESS"] as const)
+        ? "PROGRESS"
         : line.startsWith(FILE)
-          ? ([FILE, "FILE"] as const)
+          ? "FILE"
           : undefined;
+    if (!type) {
+      if (line) this.appendLog(job, line);
+      return;
+    }
+    let persist: "now" | "throttled";
     try {
-      if (protocol?.[1] === "META") {
-        const [title, site, thumbnail] = Effect.runSync(
-          decodeMeta(line.slice(META.length)),
-        );
-        if (typeof title === "string") job.title = title;
-        if (typeof site === "string") job.site = site;
-        if (typeof thumbnail === "string" && /^https?:\/\//.test(thumbnail))
-          job.thumbnail = thumbnail;
-        job.status = "downloading";
-        job.progress = 0;
-        this.save(job);
-        return;
-      }
-      if (protocol?.[1] === "PROGRESS") {
-        const p: ProgressValue = Effect.runSync(
-          decodeJson(ProgressMessage, line.slice(PROGRESS.length)),
-        );
-        const total = Number(p.total_bytes || p.total_bytes_estimate);
-        const downloaded = Number(p.downloaded_bytes);
-        job.progress =
-          total > 0 && Number.isFinite(downloaded)
-            ? Math.min(100, Math.max(0, (downloaded / total) * 100))
-            : 0;
-        job.speed = typeof p.speed === "number" && p.speed > 0 ? p.speed : null;
-        job.eta = typeof p.eta === "number" && p.eta >= 0 ? p.eta : null;
-        job.status = p.status === "finished" ? "processing" : "downloading";
-        if (this.time.now() - (this.writes.get(job.id) || 0) > 1000) {
-          this.save(job);
-          this.writes.set(job.id, this.time.now());
-        }
-        return;
-      }
-      if (protocol?.[1] === "FILE") {
-        const path: string = Effect.runSync(
-          decodeJson(FileMessage, line.slice(FILE.length)),
-        );
-        this.validateFilePath(job, path);
-        const stat = statSync(path);
-        if (!job.files.some((f) => f.path === path))
-          job.files.push({ path, name: basename(path), size: stat.size });
-        this.save(job);
-        return;
-      }
+      persist = this.apply(job, type, line);
     } catch (error) {
       // Malformed child output must not stop draining its streams. Persist the
-      // diagnostic immediately so a crash or hung process cannot hide it.
-      if (protocol) {
-        const detail =
-          error instanceof Error ? error.message : "Unable to decode message.";
-        job.logs =
-          `${job.logs}\nInvalid ${protocol[1]} message: ${detail}`.slice(
-            -16_000,
-          );
-        this.save(job);
-        return;
+      // diagnostic promptly so a crash or hung process cannot hide it, but at
+      // most once per interval for each message type.
+      this.appendLog(
+        job,
+        `Invalid ${type} message: ${messageOf(error, "Unable to decode message.")}`,
+      );
+      const key = `${job.id}\t${type}`;
+      const now = this.time.now();
+      const last = this.diagnostics.get(key);
+      if (last === undefined || now - last >= DIAGNOSTIC_SAVE_INTERVAL) {
+        this.diagnostics.set(key, now);
+        this.saveFromOutput(job);
       }
+      return;
     }
-    if (line) job.logs = `${job.logs}\n${line}`.slice(-16_000);
+    if (persist === "now") return this.saveFromOutput(job);
+    const now = this.time.now();
+    if (now - (this.writes.get(job.id) || 0) > 1000) {
+      this.writes.set(job.id, now);
+      this.saveFromOutput(job);
+    }
   }
   /**
    * Stops the queue: no further jobs start, every job fiber is interrupted

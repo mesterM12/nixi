@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Exit, Fiber, Layer } from "effect";
+import { Effect, Exit, Fiber, Layer, Logger, References } from "effect";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { JobExecutor } from "../../src/effect/job-executor";
 import {
@@ -60,8 +60,41 @@ test("stopProcess bounds best-effort cleanup when settlement never resolves", as
     cancel,
   };
 
-  await Effect.runPromise(stopProcess(process, "20 millis"));
+  const warnings: { message: unknown; annotations: unknown }[] = [];
+  const capture = Logger.make(({ message, logLevel, fiber }) => {
+    if (logLevel === "Warn")
+      warnings.push({
+        message,
+        annotations: fiber.getRef(References.CurrentLogAnnotations),
+      });
+  });
+  await Effect.runPromise(
+    stopProcess(process, "20 millis").pipe(
+      Effect.provide(Logger.layer([capture])),
+    ),
+  );
   expect(cancel).toHaveBeenCalledTimes(1);
+  expect(warnings).toEqual([
+    {
+      message: ["A process did not exit within its cleanup timeout"],
+      annotations: { timeout: "20ms" },
+    },
+  ]);
+});
+
+test("stopProcess does not warn when the process settles in time", async () => {
+  const warnings: unknown[] = [];
+  const capture = Logger.make(({ message, logLevel }) => {
+    if (logLevel === "Warn") warnings.push(message);
+  });
+  await Effect.runPromise(
+    stopProcess({
+      done: Promise.resolve({ code: 0, stderr: "" }),
+      settled: Promise.resolve(),
+      cancel: vi.fn(),
+    }).pipe(Effect.provide(Logger.layer([capture]))),
+  );
+  expect(warnings).toEqual([]);
 });
 
 test("runProcessEffect does not finish until a failed child has settled", async () => {

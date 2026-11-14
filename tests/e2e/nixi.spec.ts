@@ -70,12 +70,51 @@ test("single workspace is accessible, pure black, responsive and quiet while idl
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
+  // Count every library request from a fresh load, including the ones the
+  // event stream triggers when it opens and when its first revision arrives.
   let requests = 0;
+  let lastRequest = Date.now();
   page.on("request", (request) => {
-    if (request.url().includes("/api/library")) requests++;
+    if (!request.url().includes("/api/library")) return;
+    requests++;
+    lastRequest = Date.now();
   });
+  const stream = page.waitForResponse((response) =>
+    response.url().includes("/api/events"),
+  );
+  await page.reload();
+  await stream;
   await expect(page.getByLabel("Loading downloads")).toHaveCount(0);
-  expect(requests).toBeLessThanOrEqual(1);
+  // A second stream gets its first revision only after the app's own stream
+  // (opened earlier) has delivered one, so every load-time trigger has fired.
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const probe = new EventSource("/api/events");
+        probe.addEventListener("revision", () => {
+          probe.close();
+          resolve();
+        });
+        probe.onerror = () => {
+          probe.close();
+          reject(new Error("The probe event stream failed."));
+        };
+      }),
+  );
+  // Let the 100ms revision debounce run out before the window starts.
+  await expect
+    .poll(() => Date.now() - lastRequest, { timeout: 5_000 })
+    .toBeGreaterThan(500);
+  const settled = requests;
+  expect(settled).toBeGreaterThanOrEqual(1);
+  expect(settled).toBeLessThanOrEqual(3);
+  // Observation window. Nothing happens while the app is idle, so there is no
+  // event to wait for: a fixed window is the only way to show that nothing
+  // happens. 3.5s covers many 100ms debounces and Chromium's 3s EventSource
+  // reconnect delay, so polling, a revision loop, or a stream that keeps
+  // reconnecting (each open triggers a refresh) would all be counted.
+  await page.waitForTimeout(3_500);
+  expect(requests).toBe(settled);
   expect(errors).toEqual([]);
   await page.screenshot({
     path: `test-results/nixi-${testInfo.project.name}.png`,

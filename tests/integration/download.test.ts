@@ -196,17 +196,25 @@ test.skipIf(!toolPaths.ytDlp || !toolPaths.ffmpeg || !toolPaths.ffprobe)(
         url: source + "/slow.mp4",
       });
       const slowJob = (await slow.json()).jobs[0] as Job;
+      // "downloading" is set by yt-dlp's before_dl META line, so the child
+      // process is running and streaming the never-ending response. (The
+      // queue sets "extracting" before the process is even spawned.)
       await waitFor(
         () => app.queue.get(slowJob.id),
-        (job) =>
-          ["extracting", "downloading", "processing"].includes(job.status),
-        { message: "Slow fixture never started" },
+        (job) => job.status === "downloading",
+        { message: "Slow fixture never started downloading" },
       );
+      expect(app.queue.active).toBe(1);
       expect(
         (await request(`/api/jobs/${slowJob.id}/cancel`, "POST")).status,
       ).toBe(200);
+      // `wait` also requires `active === 0`: the job's slot is released only
+      // after its yt-dlp process has exited.
       await wait(slowJob.id);
-      expect(app.queue.get(slowJob.id).status).toBe("cancelled");
+      const cancelled = app.queue.get(slowJob.id);
+      expect(cancelled.status).toBe("cancelled");
+      expect(cancelled.speed).toBeNull();
+      expect(app.queue.active).toBe(0);
       const foreign = await fetch(base + "/api/history/clear", {
         method: "POST",
         headers: { Origin: "https://evil.test" },

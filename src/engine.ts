@@ -278,7 +278,7 @@ const PreviewEntry = Schema.Struct({
   extractor: Schema.optional(Schema.NullOr(Schema.String)),
   thumbnail: Schema.optional(Schema.NullOr(Schema.String)),
   duration: Schema.optional(Schema.NullOr(Schema.Number)),
-  formats: Schema.optional(Schema.Array(PreviewFormat)),
+  formats: Schema.optional(Schema.NullOr(Schema.Array(PreviewFormat))),
 });
 export const PreviewMetadata = Schema.Struct({
   title: Schema.optional(Schema.NullOr(Schema.String)),
@@ -287,7 +287,7 @@ export const PreviewMetadata = Schema.Struct({
   extractor: Schema.optional(Schema.NullOr(Schema.String)),
   thumbnail: Schema.optional(Schema.NullOr(Schema.String)),
   duration: Schema.optional(Schema.NullOr(Schema.Number)),
-  formats: Schema.optional(Schema.Array(PreviewFormat)),
+  formats: Schema.optional(Schema.NullOr(Schema.Array(PreviewFormat))),
   entries: Schema.optional(
     Schema.NullOr(Schema.Array(Schema.NullOr(PreviewEntry))),
   ),
@@ -323,13 +323,15 @@ const previewInfo = (info: PreviewMetadataValue): VideoInfo => {
   };
 };
 
+/** The preview document: `--dump-single-json` prints one JSON object per
+ * line, so the first line that starts with `{` is the response. Shared by
+ * the synchronous and Effect decoders so both read the same line. */
+const previewLine = (lines: ReadonlyArray<string>) =>
+  lines.find((value) => value.startsWith("{"));
 /** Synchronous compatibility helper. Preview processes use the Effect decoder
  * below so malformed external data becomes a typed tool failure. */
 export function parseInfo(output: string): VideoInfo {
-  const line = output
-    .trim()
-    .split("\n")
-    .find((value) => value.startsWith("{"));
+  const line = previewLine(output.trim().split("\n"));
   if (!line) throw new Error("No video information was returned.");
   return previewInfo(Schema.decodeUnknownSync(PreviewMetadataJson)(line));
 }
@@ -390,14 +392,15 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(function* (
         Effect.flatMap((result) =>
           result.code === 0
             ? Effect.gen(function* () {
-                if (!lines.length)
+                const line = previewLine(lines);
+                if (!line)
                   return yield* new ToolExecutionError({
                     message: "No video information was returned.",
                     retryable: false,
                   });
                 const metadata = yield* Schema.decodeUnknownEffect(
                   PreviewMetadataJson,
-                )(lines.join("\n")).pipe(
+                )(line).pipe(
                   Effect.mapError(
                     () =>
                       new ToolExecutionError({

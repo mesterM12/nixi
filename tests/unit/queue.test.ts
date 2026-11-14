@@ -79,12 +79,45 @@ function setup(options: { time?: { now: () => number } } = {}) {
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 test("uses the injected clock for timestamps and folder names", () => {
-  let now = Date.parse("2026-11-10T12:00:00.000Z");
+  // Capture folders are named from the local date, so build the instant from
+  // local fields: the expectation then holds in every time zone.
+  const now = new Date(2026, 10, 10, 12).getTime();
   const q = setup({ time: { now: () => now } });
   const job = q.add(["https://example.com/clock"], opts).jobs[0];
-  expect(job.createdAt).toBe("2026-11-10T12:00:00.000Z");
+  expect(job.createdAt).toBe(new Date(now).toISOString());
   expect(basename(job.directory)).toBe("2026-11-10_001");
-  expect(q.revision).toBeGreaterThan(0);
+  expect(q.revision).toBe(now + 2);
+});
+test("a failed construction rethrows the original error", () => {
+  const store = new Store(":memory:");
+  cleanups.push(async () => store.close());
+  const stale = {
+    id: "stale",
+    url: "https://example.com/stale",
+    title: "stale",
+    site: "example.com",
+    thumbnail: null,
+    status: "downloading" as const,
+    options: opts,
+    directory: join(tmpdir(), "nixi-stale"),
+    progress: 0,
+    speed: null,
+    eta: null,
+    files: [],
+    error: null,
+    logs: "",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  store.save(stale);
+  const failure = new Error("SQLITE_FULL: database or disk is full");
+  const failing = Object.assign(Object.create(store), {
+    save: () => {
+      throw failure;
+    },
+  }) as Store;
+  // Recovering the interrupted job saves it, which fails here.
+  expect(() => new Queue(failing, { executor })).toThrow(failure);
 });
 test("file rejects symlinked capture directories and files", () => {
   const q = setup();
