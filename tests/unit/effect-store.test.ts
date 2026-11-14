@@ -125,6 +125,22 @@ describe("JobStore service", () => {
     expect(error).toMatchObject({ _tag: "StoreError", message: "disk full" });
   });
 
+  test("malformed persisted JSON is rejected at the Store boundary", () => {
+    const store = new Store(":memory:");
+    try {
+      store.db
+        .prepare("INSERT INTO jobs(id,data) VALUES(?,?)")
+        .run("bad", JSON.stringify({ id: "bad", status: "invalid" }));
+      expect(() => store.jobs()).toThrow();
+      store.db
+        .prepare("INSERT INTO settings(id,data) VALUES(1,?)")
+        .run(JSON.stringify({ concurrency: 99 }));
+      expect(() => store.settings()).toThrow();
+    } finally {
+      store.close();
+    }
+  });
+
   test("SQLite failures surface as typed StoreError values", async () => {
     const broken: StorePort = {
       jobs: () => {
