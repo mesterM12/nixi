@@ -71,7 +71,18 @@ export function createApp(
   let runtime: ManagedRuntime.ManagedRuntime<any, never> | undefined;
   let snapshot!: () => Snapshot;
   const rollback = () => {
-    void queue.shutdown().finally(() => store.close());
+    // createApp is intentionally synchronous, so it cannot await rollback. The
+    // queue owns asynchronous executor shutdown; retain that ownership until
+    // it settles, close the store afterward, and consume failures so startup
+    // errors never turn cleanup into an unhandled rejection.
+    const cleanup = queue.shutdown().then(
+      () => store.close(),
+      (error) => {
+        store.close();
+        throw error;
+      },
+    );
+    cleanup.catch(() => undefined);
     runtime = undefined;
   };
   try {
