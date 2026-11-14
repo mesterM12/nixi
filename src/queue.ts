@@ -9,39 +9,84 @@ import {
 } from "node:fs";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import {
-  downloadArgs,
-  explainError,
-  FILE,
-  META,
-  PROGRESS,
-  runYtDlp,
-  type RunningProcess,
-} from "./engine";
+  Cause,
+  Context,
+  Effect,
+  Exit,
+  FiberSet,
+  Layer,
+  Scope,
+  Semaphore,
+  type Fiber,
+} from "effect";
+import { explainError, FILE, META, PROGRESS } from "./engine";
 import { createCaptureDirectory } from "./folders";
-import { Store } from "./store";
-import { normalizeMp4, prepareOriginal } from "./media";
+import type { StorePort } from "./store";
+import { JobExecutor, type JobExecutorService } from "./effect/job-executor";
+import { JobStore, storePort } from "./effect/job-store";
 import { optionsKey } from "./lib/library";
 import type { Job, Options, Settings } from "./types";
+
+export { JobExecutor, type JobExecutorService } from "./effect/job-executor";
 
 export const activeStatuses = new Set([
   "extracting",
   "downloading",
   "processing",
 ]);
+
+const STOPPED =
+  "nixi stopped before this download finished. Retry to resume any partial files.";
+
+export type QueueOptions = {
+  /** Runs each job's tools. Defaults to `JobExecutor.layerLive`
+   * (yt-dlp, ffprobe and ffmpeg), built in the queue's own scope. */
+  readonly executor?: JobExecutorService;
+};
+
+/** Runs a synchronous step as an Effect, keeping whatever it throws. */
+const attempt = <A>(evaluate: () => A) =>
+  Effect.try({ try: evaluate, catch: (error) => error });
+
+const messageOf = (error: unknown, fallback: string) =>
+  error instanceof Error ? error.message : fallback;
+
+/**
+ * Download queue.
+ *
+ * The public API is synchronous (HTTP handlers and tests call it directly),
+ * and every state transition still happens synchronously on `this.jobs`.
+ * Work is structured with Effect:
+ *
+ * - each launched job is one fiber in a `FiberSet` owned by the queue's
+ *   `Scope`; the fiber runs the injected `JobExecutor` and persists its final
+ *   state in an uninterruptible `onExit` finalizer;
+ * - a `Semaphore` owns the concurrency slots, and a slot is only released
+ *   once the job's fiber, and therefore its process, has fully stopped;
+ * - `pending` keeps FIFO order, because cancellation and retry reorder work;
+ * - cancelling interrupts a job's fiber, and closing the scope (`shutdown`)
+ *   interrupts every fiber and waits for their finalizers.
+ */
 export class Queue {
   jobs: Job[];
   settings: Settings;
-  private running = new Map<string, RunningProcess>();
+  private running = new Map<string, Fiber.Fiber<unknown, unknown>>();
   private writes = new Map<string, number>();
   private stopping = false;
-  private tasks = new Set<Promise<void>>();
   private started = false;
+  private pumping = false;
+  private repump = false;
+  private closing: Promise<void> | undefined;
   private enqueueOrder = Date.now();
   private byId = new Map<string, Job>();
   private activeKeys = new Map<string, string>();
   private pending: string[] = [];
   private listeners = new Set<() => void>();
   private notification: ReturnType<typeof setTimeout> | undefined;
+  private readonly scope: Scope.Closeable = Scope.makeUnsafe();
+  private readonly slots: Semaphore.Semaphore;
+  private readonly fibers: FiberSet.FiberSet<void, never>;
+  private readonly executor: JobExecutorService;
   revision = Date.now();
   get subscriberCount() {
     return this.listeners.size;
@@ -60,7 +105,10 @@ export class Queue {
         for (const listener of this.listeners) listener();
       }, 100);
   }
-  constructor(readonly store: Store) {
+  constructor(
+    readonly store: StorePort,
+    options: QueueOptions = {},
+  ) {
     this.settings = store.settings();
     this.jobs = store.jobs();
     this.byId = new Map(this.jobs.map((job) => [job.id, job]));
@@ -71,12 +119,25 @@ export class Queue {
     for (const job of this.jobs) {
       if (activeStatuses.has(job.status)) {
         job.status = "failed";
-        job.error =
-          "nixi stopped before this download finished. Retry to resume any partial files.";
+        job.error = STOPPED;
         this.save(job);
       }
     }
     this.indexPending();
+    this.slots = Semaphore.makeUnsafe(this.settings.concurrency);
+    // Scope finalizers run in reverse: job fibers stop before the executor's
+    // resources are released.
+    this.executor =
+      options.executor ??
+      Effect.runSync(
+        Layer.build(JobExecutor.layerLive).pipe(
+          Effect.map((context) => Context.get(context, JobExecutor)),
+          Scope.provide(this.scope),
+        ),
+      );
+    this.fibers = Effect.runSync(
+      FiberSet.make<void, never>().pipe(Scope.provide(this.scope)),
+    );
   }
   private indexPending() {
     this.pending = this.jobs
@@ -177,6 +238,8 @@ export class Queue {
     mkdirSync(value.downloadDir, { recursive: true });
     this.store.saveSettings(value);
     this.settings = value;
+    // Shrinking never interrupts running jobs; it only delays new ones.
+    Effect.runSync(this.slots.resize(value.concurrency));
     this.changed();
     this.pump();
   }
@@ -190,7 +253,9 @@ export class Queue {
     this.save(job);
     this.releaseKey(job);
     this.pending = this.pending.filter((pending) => pending !== id);
-    this.running.get(id)?.cancel();
+    // Interruption stops the job's process; its slot is released once the
+    // process has exited, which also starts the next queued job.
+    this.running.get(id)?.interruptUnsafe();
     this.pump();
     return job;
   }
@@ -284,113 +349,144 @@ export class Queue {
   }
   private pump() {
     if (this.stopping || !this.started) return;
-    while (this.running.size < this.settings.concurrency) {
-      const id = this.pending.shift();
-      if (!id) break;
-      const job = this.byId.get(id);
-      if (!job || job.status !== "queued") continue;
-      this.launch(job);
+    // A job can finish synchronously inside `dispatch` (for example when its
+    // tool cannot start) and pump again from its finalizer; fold that into
+    // the outer loop instead of recursing once per failed job.
+    if (this.pumping) {
+      this.repump = true;
+      return;
+    }
+    this.pumping = true;
+    try {
+      do {
+        this.repump = false;
+        Effect.runSync(this.dispatch);
+      } while (this.repump && !this.stopping);
+    } finally {
+      this.pumping = false;
     }
   }
-  private launch(job: Job) {
-    job.status = "extracting";
-    job.error = null;
-    this.save(job);
-    try {
-      mkdirSync(job.directory, { recursive: true });
-      const directory = lstatSync(job.directory);
-      if (directory.isSymbolicLink() || !directory.isDirectory())
-        throw new Error("This capture folder is not a real directory.");
-      const running = runYtDlp(
-        downloadArgs(job.url, job.options, job.directory),
-        (line) => this.line(job, line),
+  /** Starts queued jobs, oldest first, while slots are free. Synchronous:
+   * each job's fiber runs immediately until its first asynchronous step. */
+  private readonly dispatch: Effect.Effect<void> = Effect.gen(
+    { self: this },
+    function* () {
+      while (!this.stopping && this.pending.length) {
+        if (!(yield* this.slots.takeIfAvailable(1))) return;
+        const job = this.byId.get(this.pending.shift()!);
+        if (!job || job.status !== "queued") {
+          yield* this.slots.release(1);
+          continue;
+        }
+        job.status = "extracting";
+        job.error = null;
+        this.save(job);
+        yield* FiberSet.run(this.fibers, this.lifecycle(job));
+      }
+    },
+  );
+  /** One job, from directory preparation to its persisted final state. Owns
+   * one slot, which is returned only after every finalizer has run. */
+  private lifecycle(job: Job): Effect.Effect<void> {
+    return Effect.withFiber((fiber) => {
+      this.running.set(job.id, fiber);
+      return this.execute(job).pipe(
+        Effect.provideService(JobExecutor, this.executor),
+        Effect.onExit((exit) =>
+          Effect.sync(() => this.settle(job, fiber, exit)).pipe(
+            Effect.andThen(this.slots.release(1)),
+            Effect.andThen(Effect.sync(() => this.pump())),
+          ),
+        ),
+        // The outcome is recorded on the job; the fiber itself never fails.
+        Effect.ignoreCause,
       );
-      this.running.set(job.id, running);
-      const finished = running.done
-        .then(async (result) => {
-          if (job.status !== "cancelled") {
-            if (result.code === 0 && job.files.length) {
-              if (this.stopping) throw new Error("nixi is stopping.");
-              if (["video", "original"].includes(job.options.format)) {
-                job.status = "processing";
-                job.speed = null;
-                job.eta = null;
-                this.save(job);
-                const sourceFiles = job.files.length;
-                for (let index = 0; index < sourceFiles; index++) {
-                  if (this.get(job.id).status === "cancelled" || this.stopping)
-                    return;
-                  const file = this.file(job, index);
-                  const onLine = (line: string) => this.line(job, line);
-                  const conversion =
-                    job.options.format === "original"
-                      ? prepareOriginal(file.path, onLine, job.options.quality)
-                      : normalizeMp4(file.path, onLine, {
-                          quality: job.options.quality,
-                        });
-                  this.running.set(job.id, conversion);
-                  const result = await conversion.done;
-                  if (
-                    result.filePath &&
-                    result.filePath !== file.path &&
-                    !job.files.some((f) => f.path === result.filePath)
-                  )
-                    job.files.push({
-                      path: result.filePath,
-                      name: basename(result.filePath),
-                      size: statSync(result.filePath).size,
-                    });
-                  job.files[index].size = statSync(file.path).size;
-                }
-                if (this.get(job.id).status === "cancelled" || this.stopping)
-                  return;
-              }
-              job.status = "completed";
-              job.progress = 100;
-            } else {
-              job.status = "failed";
-              job.error =
-                result.code === 0
-                  ? "yt-dlp finished without creating a media file."
-                  : explainError(result.stderr, job.options.cookiesBrowser);
-            }
-          }
-        })
-        .catch((error) => {
-          if (job.status !== "cancelled") {
-            job.status = "failed";
-            job.error =
-              error instanceof Error ? error.message : "Download failed.";
-          }
-        })
-        .finally(() => {
-          if (
-            this.stopping &&
-            job.status !== "completed" &&
-            job.status !== "cancelled"
-          ) {
-            job.status = "failed";
-            job.error =
-              "nixi stopped before this download finished. Retry to resume any partial files.";
-          }
-          job.speed = null;
-          job.eta = null;
-          this.save(job);
-          this.running.delete(job.id);
-          this.releaseKey(job);
-          this.changed();
-          this.writes.delete(job.id);
-          this.tasks.delete(finished);
-          this.pump();
-        });
-      this.tasks.add(finished);
-    } catch (error) {
+    });
+  }
+  private execute(job: Job): Effect.Effect<void, unknown, JobExecutor> {
+    return Effect.gen({ self: this }, function* () {
+      const executor = yield* JobExecutor;
+      const onLine = (line: string) => this.line(job, line);
+      yield* attempt(() => {
+        mkdirSync(job.directory, { recursive: true });
+        const directory = lstatSync(job.directory);
+        if (directory.isSymbolicLink() || !directory.isDirectory())
+          throw new Error("This capture folder is not a real directory.");
+      });
+      const result = yield* executor.download(job, onLine);
+      if (job.status === "cancelled") return;
+      if (result.code !== 0 || !job.files.length) {
+        job.status = "failed";
+        job.error =
+          result.code === 0
+            ? "yt-dlp finished without creating a media file."
+            : explainError(result.stderr, job.options.cookiesBrowser);
+        return;
+      }
+      if (this.stopping)
+        return yield* Effect.fail(new Error("nixi is stopping."));
+      if (job.options.format === "video" || job.options.format === "original") {
+        job.status = "processing";
+        job.speed = null;
+        job.eta = null;
+        this.save(job);
+        // Conversions may append companion files; only convert the sources.
+        const sourceFiles = job.files.length;
+        for (let index = 0; index < sourceFiles; index++) {
+          if (this.halted(job)) return;
+          const file = yield* attempt(() => this.file(job, index));
+          const converted = yield* executor.convert(job, file.path, onLine);
+          yield* attempt(() => {
+            if (
+              converted.filePath &&
+              converted.filePath !== file.path &&
+              !job.files.some((f) => f.path === converted.filePath)
+            )
+              job.files.push({
+                path: converted.filePath,
+                name: basename(converted.filePath),
+                size: statSync(converted.filePath).size,
+              });
+            job.files[index].size = statSync(file.path).size;
+          });
+        }
+        if (this.halted(job)) return;
+      }
+      job.status = "completed";
+      job.progress = 100;
+    });
+  }
+  private halted(job: Job) {
+    return job.status === "cancelled" || this.stopping;
+  }
+  /** Records how a job's fiber ended. Runs uninterruptibly, exactly once. */
+  private settle(
+    job: Job,
+    fiber: Fiber.Fiber<unknown, unknown>,
+    exit: Exit.Exit<void, unknown>,
+  ) {
+    if (Exit.isFailure(exit) && job.status !== "cancelled") {
       job.status = "failed";
-      job.error =
-        error instanceof Error ? error.message : "Unable to start yt-dlp.";
-      this.releaseKey(job);
-      this.save(job);
+      job.error = Cause.hasInterruptsOnly(exit.cause)
+        ? STOPPED
+        : messageOf(Cause.squash(exit.cause), "Download failed.");
     }
+    // Whatever the job was doing when nixi stopped, keep the partial files
+    // and make it retryable.
+    if (
+      this.stopping &&
+      job.status !== "completed" &&
+      job.status !== "cancelled"
+    ) {
+      job.status = "failed";
+      job.error = STOPPED;
+    }
+    job.speed = null;
+    job.eta = null;
+    this.save(job);
+    if (this.running.get(job.id) === fiber) this.running.delete(job.id);
+    this.releaseKey(job);
+    this.writes.delete(job.id);
   }
   private line(job: Job, line: string) {
     if (job.status === "cancelled") return;
@@ -445,12 +541,51 @@ export class Queue {
     }
     if (line) job.logs = `${job.logs}\n${line}`.slice(-16_000);
   }
-  async shutdown() {
-    this.stopping = true;
-    const pending = [...this.running.values()];
-    for (const process of pending) process.cancel();
-    await Promise.allSettled([...this.tasks]);
-    clearTimeout(this.notification);
-    this.listeners.clear();
+  /**
+   * Stops the queue: no further jobs start, every job fiber is interrupted
+   * (which stops its process and waits for it to exit), interrupted jobs are
+   * persisted as failed-but-retryable, then the executor is released.
+   * Idempotent; concurrent callers share one shutdown.
+   */
+  shutdown(): Promise<void> {
+    return (this.closing ??= Effect.runPromise(
+      Effect.suspend(() => {
+        this.stopping = true;
+        return Scope.close(this.scope, Exit.void);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            clearTimeout(this.notification);
+            this.notification = undefined;
+            this.listeners.clear();
+          }),
+        ),
+      ),
+    ));
   }
+  /** `shutdown` as an Effect, for use as a scope finalizer. */
+  readonly close: Effect.Effect<void> = Effect.promise(() => this.shutdown());
+}
+
+/**
+ * Creates a queue whose lifetime is the current `Scope`: closing the scope
+ * shuts the queue down. Jobs run with the `JobExecutor` in context.
+ */
+export const makeQueue = Effect.fnUntraced(function* (store: StorePort) {
+  const executor = yield* JobExecutor;
+  return yield* Effect.acquireRelease(
+    Effect.sync(() => new Queue(store, { executor })),
+    (queue) => queue.close,
+  );
+});
+
+/** The download queue as a scoped service over `JobStore` and `JobExecutor`. */
+export class DownloadQueue extends Context.Service<DownloadQueue, Queue>()(
+  "nixi/queue/DownloadQueue",
+) {
+  static readonly layer: Layer.Layer<
+    DownloadQueue,
+    never,
+    JobStore | JobExecutor
+  > = Layer.effect(DownloadQueue, Effect.flatMap(storePort, makeQueue));
 }

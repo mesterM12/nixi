@@ -8,46 +8,47 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect, Exit } from "effect";
 import { Store } from "../../src/store";
-import { Queue } from "../../src/queue";
+import { JobExecutor, Queue } from "../../src/queue";
 import type { Options } from "../../src/types";
-const processes = vi.hoisted(
-  () =>
-    [] as {
-      finish: (value: { code: number; stderr: string }) => void;
-      cancel: ReturnType<typeof vi.fn>;
-    }[],
-);
-vi.mock("../../src/engine", async (importOriginal) => ({
-  ...(await importOriginal<object>()),
-  runYtDlp: vi.fn(() => {
-    let finish!: (value: { code: number; stderr: string }) => void;
+
+type Handle = {
+  finish: (value: { code: number; stderr: string }) => void;
+  cancel: ReturnType<typeof vi.fn>;
+};
+const processes: Handle[] = [];
+const conversions: Handle[] = [];
+/** A fake tool run: resolves when the test calls `finish`, and is stopped
+ * (like a real process) when its fiber is interrupted. */
+function fakeRun(into: Handle[]) {
+  return Effect.suspend(() => {
+    let finish!: Handle["finish"];
     const done = new Promise<{ code: number; stderr: string }>(
       (resolve) => (finish = resolve),
     );
     const cancel = vi.fn(() => finish({ code: 1, stderr: "stopped" }));
-    processes.push({ finish, cancel });
-    return { done, cancel };
-  }),
-}));
-const conversions = vi.hoisted(
-  () =>
-    [] as {
-      finish: (value: { code: number; stderr: string }) => void;
-      cancel: ReturnType<typeof vi.fn>;
-    }[],
-);
-vi.mock("../../src/media", () => ({
-  normalizeMp4: vi.fn(() => {
-    let finish!: (value: { code: number; stderr: string }) => void;
-    const done = new Promise<{ code: number; stderr: string }>(
-      (resolve) => (finish = resolve),
+    into.push({ finish, cancel });
+    return Effect.acquireUseRelease(
+      Effect.void,
+      () => Effect.promise(() => done),
+      (_, exit) =>
+        Exit.isSuccess(exit)
+          ? Effect.void
+          : Effect.promise(async () => {
+              cancel();
+              await done;
+            }),
     );
-    const cancel = vi.fn(() => finish({ code: 1, stderr: "cancelled" }));
-    conversions.push({ finish, cancel });
-    return { done, cancel };
-  }),
-}));
+  });
+}
+const executor = JobExecutor.of({
+  download: () => fakeRun(processes),
+  convert: (_job, path) =>
+    fakeRun(conversions).pipe(
+      Effect.map((result) => ({ ...result, filePath: path })),
+    ),
+});
 const opts: Options = {
   format: "video",
   quality: "best",
@@ -64,7 +65,7 @@ afterEach(async () => {
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "nixi-queue-"));
   const store = new Store(":memory:");
-  const q = new Queue(store);
+  const q = new Queue(store, { executor });
   q.updateSettings({ ...q.settings, downloadDir: dir, concurrency: 1 });
   cleanups.push(async () => {
     await q.shutdown();
@@ -166,7 +167,7 @@ test("FIFO retry ordering survives reopening the persisted queue", () => {
   q.store.save(second);
   q.cancel(first.id);
   q.retry(first.id);
-  const restored = new Queue(q.store);
+  const restored = new Queue(q.store, { executor });
   restored.start();
   expect(restored.get(second.id).status).toBe("extracting");
   expect(restored.get(first.id).status).toBe("queued");
