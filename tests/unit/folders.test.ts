@@ -37,6 +37,54 @@ test("capture folders use the local calendar date and a collision-safe daily ind
 import { Store } from "../../src/store";
 import { Queue } from "../../src/queue";
 
+test("migration replays a durable pre-rename marker without losing media", () => {
+  const root = mkdtempSync(join(tmpdir(), "nixi-migrate-replay-"));
+  const store = new Store(":memory:");
+  try {
+    const q = new Queue(store);
+    q.updateSettings({ ...q.settings, downloadDir: root });
+    const [job] = q.add(["https://example.com/replay"], q.settings).jobs;
+    rmSync(job.directory, { recursive: true });
+    const from = join(root, job.id);
+    const target = join(root, "2026-11-10_001");
+    mkdirSync(from);
+    const path = join(from, "clip.mp4");
+    writeFileSync(path, "preserved-media");
+    job.directory = from;
+    job.files = [{ path, name: "clip.mp4", size: 15 }];
+    job.createdAt = new Date(2026, 10, 10, 23).toISOString();
+    store.save(job);
+    // This is the state after the marker and destination directory were
+    // durably written, but before the source rename.
+    mkdirSync(target);
+    writeFileSync(
+      join(root, `.nixi-migration-${job.id}.json`),
+      JSON.stringify({
+        from,
+        to: target,
+        job: {
+          ...job,
+          directory: target,
+          files: [{ ...job.files[0], path: join(target, "clip.mp4") }],
+        },
+      }),
+    );
+
+    const changes = migrateCaptureFolders([job], (updated) => store.save(updated));
+    expect(changes).toEqual([{ id: job.id, from, to: target }]);
+    expect(existsSync(from)).toBe(false);
+    expect(readFileSync(join(target, "clip.mp4"), "utf8")).toBe(
+      "preserved-media",
+    );
+    expect(job.directory).toBe(target);
+    expect(existsSync(join(root, `.nixi-migration-${job.id}.json`))).toBe(false);
+    expect(migrateCaptureFolders(store.jobs(), (updated) => store.save(updated))).toEqual([]);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("migration preserves media, rewrites saved file paths and rolls back if history cannot be saved", () => {
   const root = mkdtempSync(join(tmpdir(), "nixi-migrate-"));
   const store = new Store(":memory:");

@@ -112,9 +112,20 @@ test("runProcessEffect does not finish until a failed child has settled", async 
   expect(Exit.isFailure(exit)).toBe(true);
 });
 
-test("the job executor keeps a failed download's slot until yt-dlp has settled", async () => {
-  const { process, release } = failingButAlive();
-  const executor = await Effect.runPromise(
+const downloadJob = {
+  url: "https://example.com/v",
+  directory: "/tmp/nixi-capture",
+  options: {
+    format: "mp3",
+    quality: "best",
+    cookiesBrowser: "none",
+    playlist: false,
+    subtitles: false,
+  },
+} as Job;
+
+const executorFor = (process: RunningProcess) =>
+  Effect.runPromise(
     Effect.gen(function* () {
       return yield* JobExecutor;
     }).pipe(
@@ -131,18 +142,11 @@ test("the job executor keeps a failed download's slot until yt-dlp has settled",
       ),
     ),
   );
-  const job = {
-    url: "https://example.com/v",
-    directory: "/tmp/nixi-capture",
-    options: {
-      format: "mp3",
-      quality: "best",
-      cookiesBrowser: "none",
-      playlist: false,
-      subtitles: false,
-    },
-  } as Job;
-  const fiber = Effect.runFork(executor.download(job, () => {}));
+
+test("the job executor keeps a failed download's slot until yt-dlp has settled", async () => {
+  const { process, release } = failingButAlive();
+  const executor = await executorFor(process);
+  const fiber = Effect.runFork(executor.download(downloadJob, () => {}));
   await tick();
   expect(process.cancel).toHaveBeenCalledTimes(1);
   expect(fiber.pollUnsafe()).toBeUndefined();
@@ -150,6 +154,39 @@ test("the job executor keeps a failed download's slot until yt-dlp has settled",
   expect(Exit.isFailure(await Effect.runPromise(Fiber.await(fiber)))).toBe(
     true,
   );
+});
+
+test("the job executor bounds cleanup when an injected download never settles", async () => {
+  vi.useFakeTimers();
+  try {
+    const done = Promise.reject(new Error("download failed"));
+    done.catch(() => {});
+    const cancel = vi.fn();
+    const process: RunningProcess = {
+      // The download has failed, but the injected runner never reports that
+      // cancellation reached the child, which is the cleanup-only hang case.
+      done,
+      settled: new Promise(() => {}),
+      cancel,
+    };
+    const executor = await executorFor(process);
+    const fiber = Effect.runFork(executor.download(downloadJob, () => {}));
+    // Let the acquire/use phases reach the finalizer without relying on a
+    // fake-timer-backed macrotask.
+    for (let i = 0; i < 5 && !cancel.mock.calls.length; i++)
+      await Promise.resolve();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(fiber.pollUnsafe()).toBeUndefined();
+
+    // stopProcess's five-second bound lets Queue.shutdown release its slot
+    // even when a broken injected runner never reports process settlement.
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(Exit.isFailure(await Effect.runPromise(Fiber.await(fiber)))).toBe(
+      true,
+    );
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("interrupting a real tool stops its whole process group before completing", async () => {

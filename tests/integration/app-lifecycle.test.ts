@@ -117,6 +117,41 @@ test("rollback failures are consumed instead of becoming unhandled rejections", 
   expect(unhandled).toEqual([]);
 });
 
+test("shutdown waits for an in-flight request before closing its dependencies", async () => {
+  const store = new Store(":memory:");
+  let entered!: () => void;
+  const requestEntered = new Promise<void>((resolve) => (entered = resolve));
+  let release!: () => void;
+  const requestReleased = new Promise<void>((resolve) => (release = resolve));
+  const finder = Layer.succeed(
+    Finder,
+    Finder.of({
+      open: () =>
+        Effect.sync(entered).pipe(
+          Effect.andThen(Effect.promise(() => requestReleased)),
+        ),
+    }),
+  );
+  const app = createApp(store, undefined, { finder });
+  const request = app.fetch(
+    new Request("http://127.0.0.1:43174/api/cookies/permissions", {
+      method: "POST",
+      headers: { host: "127.0.0.1:43174", origin: "http://127.0.0.1:43174" },
+    }),
+  );
+  await requestEntered;
+
+  const close = vi.spyOn(store, "close");
+  const shutdown = app.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(close).not.toHaveBeenCalled();
+
+  release();
+  await expect(request).resolves.toMatchObject({ status: 200 });
+  await shutdown;
+  expect(close).toHaveBeenCalledTimes(1);
+});
+
 test("shutdown releases every resource even when an early step fails, once", async () => {
   const store = new Store(":memory:");
   const limiter = Layer.succeed(

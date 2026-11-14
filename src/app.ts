@@ -178,6 +178,19 @@ export function createApp(
 
   let stopped = false;
   let stopping: Promise<void> | undefined;
+  // Keep every request fiber alive in the registry until its result has been
+  // observed. Shutdown closes request-scoped services first, then joins this
+  // set before releasing the queue, store, or runtime. A Set of promises is
+  // intentional here: `runPromiseExit` preserves the request AbortSignal
+  // semantics while making completion observable without changing the public
+  // app API.
+  const activeRequests = new Set<Promise<Exit.Exit<Response, unknown>>>();
+  const waitForRequests = async () => {
+    // `stopped` is set before shutdown starts, so no new request can be added
+    // while this loop is draining. The loop also tolerates a request settling
+    // between the size check and the snapshot.
+    while (activeRequests.size) await Promise.allSettled([...activeRequests]);
+  };
   /**
    * Fetch-compatible handler for `@hono/node-server`. Each request runs as
    * its own fiber; aborting `request.signal` (client disconnect) interrupts
@@ -185,10 +198,16 @@ export function createApp(
    */
   const fetch = async (request: Request): Promise<Response> => {
     if (stopped) return json({ error: "nixi is stopping." }, 503);
-    const exit = await runtimeOwned.runPromiseExit(handle(request), {
+    const running = runtimeOwned.runPromiseExit(handle(request), {
       signal: request.signal,
     });
-    return Exit.isSuccess(exit) ? exit.value : causeResponse(exit.cause);
+    activeRequests.add(running);
+    try {
+      const exit = await running;
+      return Exit.isSuccess(exit) ? exit.value : causeResponse(exit.cause);
+    } finally {
+      activeRequests.delete(running);
+    }
   };
   /** Each step runs even if an earlier one fails; the first failure is
    * reported once everything has been released. */
@@ -211,6 +230,10 @@ export function createApp(
         ]),
       ),
     );
+    // Request cancellation (including the lookup limiter's cancellation)
+    // settles each fiber, but it does not release its dependencies by itself.
+    // Join all fibers before closing anything they may still be using.
+    await step(waitForRequests);
     await step(() => queueOwned.shutdown());
     await step(() => store.close());
     await step(() => runtimeOwned.dispose());

@@ -6,7 +6,6 @@ import {
   Effect,
   Exit,
   Runtime,
-  Schedule,
   Schema,
 } from "effect";
 import { json } from "../http/errors";
@@ -95,15 +94,40 @@ export const listen = Effect.fn("nixi.http.listen")(function* (options: {
     // connections, which `server.close()` does not revisit, so close idle
     // ones periodically while waiting.
     (server) =>
-      Effect.promise(() => stopListening(server)).pipe(
-        Effect.raceFirst(
-          Effect.sync(() => server.closeIdleConnections()).pipe(
-            Effect.repeat(Schedule.spaced("25 millis")),
+      Effect.gen(function* () {
+        // Keep the idle-connection assist as a scoped resource rather than a
+        // detached fiber. Detached fibers survive an interrupted finalizer
+        // and can keep running (and retaining the server) after the listener
+        // scope has closed.
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            setInterval(() => server.closeIdleConnections(), 25),
           ),
-        ),
-        Effect.timeoutOption(options.drainTimeout ?? Duration.seconds(2)),
-        Effect.andThen(Effect.promise(() => close(server))),
-      ),
+          (idleCleanup) =>
+            Effect.gen(function* () {
+              // Wait for active responses to finish, but force-close them once
+              // the drain deadline expires. The first idle cleanup is not
+              // allowed to race this wait because it would close active
+              // connections immediately.
+              yield* Effect.promise(() => stopListening(server)).pipe(
+                Effect.timeoutOption(
+                  options.drainTimeout ?? Duration.seconds(2),
+                ),
+              );
+              yield* Effect.sync(() => server.closeAllConnections());
+              // closeAllConnections causes the close callback to resolve; do
+              // not leave an unbounded join in a finalizer if a broken server
+              // implementation fails to do so.
+              yield* Effect.promise(() => stopListening(server)).pipe(
+                Effect.timeoutOption(
+                  options.drainTimeout ?? Duration.seconds(2),
+                ),
+                Effect.ignore,
+              );
+            }),
+          (idleCleanup) => Effect.sync(() => clearInterval(idleCleanup)),
+        );
+      }),
   );
   const address = server.address();
   const port =
@@ -130,13 +154,6 @@ const stopListening = (server: HttpServer) => {
   }
   return promise;
 };
-/** Stops listening and drops every remaining connection. */
-const close = (server: HttpServer) => {
-  const promise = stopListening(server);
-  server.closeAllConnections();
-  return promise;
-};
-
 /**
  * Claims the port, builds the app, and starts the queue — in that order, so a
  * second process can never recover jobs still being downloaded by the first.

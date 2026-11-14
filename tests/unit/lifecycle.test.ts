@@ -119,6 +119,40 @@ test("open responses still receive the app's shutdown output before connections 
   expect(listener.server.listening).toBe(false);
 });
 
+test("drains an open response body before closing the listener", async () => {
+  let finish!: () => void;
+  const listener = await Effect.runPromise(
+    Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const value = yield* listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        drainTimeout: "200 millis",
+      }).pipe(Scope.provide(scope));
+      value.setHandler(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                const encoder = new TextEncoder();
+                controller.enqueue(encoder.encode("open;"));
+                finish = () => {
+                  controller.enqueue(encoder.encode("closed naturally"));
+                  controller.close();
+                };
+              },
+            }),
+          ),
+      );
+      return { value, scope };
+    }),
+  );
+  const body = (await fetch(listener.value.url)).text();
+  setTimeout(finish, 25);
+  await Effect.runPromise(Scope.close(listener.scope, Exit.void));
+  expect(await body).toBe("open;closed naturally");
+});
+
 test("requests that arrive before the app is ready get a JSON 503", async () => {
   const listener = await Effect.runPromise(
     Effect.gen(function* () {

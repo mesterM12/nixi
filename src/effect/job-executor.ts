@@ -12,7 +12,7 @@ import {
 import type { Job } from "../types";
 import {
   ProcessRunner,
-  settlementOf,
+  stopProcess,
   ToolExecutionError,
   ToolSpawnError,
   type ProcessResult,
@@ -64,14 +64,11 @@ export class JobExecutor extends Context.Service<
 
 export type JobExecutorService = JobExecutor["Service"];
 
-/** Stops yt-dlp and waits, without a bound, until it has actually exited:
- * the queue keeps the job's slot until then (`runTool` escalates to SIGKILL
- * after 3 seconds). */
-const stopDownload = (process: RunningProcess) =>
-  Effect.promise(() => {
-    process.cancel();
-    return settlementOf(process);
-  });
+/** Best-effort download cleanup. The shared policy bounds finalizer time so a
+ * broken injected runner cannot hold a queue slot (or Queue.shutdown) forever.
+ * A timeout is logged by `stopProcess`; the interrupted operation remains the
+ * original result, while the child may continue running as a diagnosed leak. */
+const stopDownload = (process: RunningProcess) => stopProcess(process);
 
 const makeJobExecutor = Effect.fnUntraced(function* (ytDlp: string | null) {
   const context = yield* Effect.context<MediaServices>();
