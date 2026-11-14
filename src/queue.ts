@@ -1,5 +1,13 @@
-import { mkdirSync, realpathSync, statSync } from "node:fs";
-import { basename, isAbsolute, relative } from "node:path";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  statSync,
+} from "node:fs";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import {
   downloadArgs,
   explainError,
@@ -230,15 +238,49 @@ export class Queue {
       )
         this.remove(job.id);
   }
+  private validateFilePath(job: Job, path: string) {
+    // Do not follow a capture directory or any path component supplied by the
+    // persisted job. realpath() alone would turn a symlink into an apparently
+    // safe path and would make the check-and-use sequence racy.
+    const directory = lstatSync(job.directory);
+    if (directory.isSymbolicLink() || !directory.isDirectory())
+      throw new Error("This capture folder is not a real directory.");
+    const rel = relative(job.directory, path);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel))
+      throw new Error("This file is outside the download folder.");
+    let current = job.directory;
+    const parts = rel.split(sep);
+    for (const [index, part] of parts.entries()) {
+      current = join(current, part);
+      const entry = lstatSync(current);
+      if (entry.isSymbolicLink())
+        throw new Error("This file or its folder is a symlink.");
+      if (index < parts.length - 1 && !entry.isDirectory())
+        throw new Error("This file is outside the download folder.");
+    }
+    if (!lstatSync(path).isFile())
+      throw new Error("This file is outside the download folder.");
+  }
   file(job: Job, index: number) {
     const file = job.files[index];
     if (!file) throw new Error("File not found.");
-    // Validate again at use time: a file could have been replaced by a symlink.
-    const actual = realpathSync(file.path);
-    const rel = relative(realpathSync(job.directory), actual);
-    if (rel.startsWith("..") || isAbsolute(rel) || !statSync(actual).isFile())
-      throw new Error("This file is outside the download folder.");
-    return { ...file, path: actual };
+    this.validateFilePath(job, file.path);
+    return { ...file, path: file.path };
+  }
+  /** Open a validated capture file, protecting the final path component from
+   * being swapped for a symlink between validation and open(). */
+  openFile(job: Job, index: number) {
+    const file = this.file(job, index);
+    let fd: number | undefined;
+    try {
+      fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      if (!fstatSync(fd).isFile())
+        throw new Error("This is not a regular file.");
+      return { ...file, fd };
+    } catch (error) {
+      if (fd !== undefined) closeSync(fd);
+      throw error;
+    }
   }
   private pump() {
     if (this.stopping || !this.started) return;
@@ -256,6 +298,9 @@ export class Queue {
     this.save(job);
     try {
       mkdirSync(job.directory, { recursive: true });
+      const directory = lstatSync(job.directory);
+      if (directory.isSymbolicLink() || !directory.isDirectory())
+        throw new Error("This capture folder is not a real directory.");
       const running = runYtDlp(
         downloadArgs(job.url, job.options, job.directory),
         (line) => this.line(job, line),
@@ -382,14 +427,10 @@ export class Queue {
         return;
       }
       if (line.startsWith(FILE)) {
-        const path = realpathSync(JSON.parse(line.slice(FILE.length)));
-        const rel = relative(realpathSync(job.directory), path);
-        if (rel.startsWith("..") || isAbsolute(rel))
-          throw new Error(
-            "yt-dlp returned a file outside its download folder.",
-          );
+        const path = JSON.parse(line.slice(FILE.length));
+        if (typeof path !== "string") throw new Error("Invalid file path.");
+        this.validateFilePath(job, path);
         const stat = statSync(path);
-        if (!stat.isFile()) return;
         if (!job.files.some((f) => f.path === path))
           job.files.push({ path, name: basename(path), size: stat.size });
         this.save(job);

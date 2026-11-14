@@ -1,5 +1,11 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../../src/store";
@@ -68,6 +74,25 @@ function setup() {
   return q;
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+test("file rejects symlinked capture directories and files", () => {
+  const q = setup();
+  const job = q.add(["https://example.com/safe"], opts).jobs[0];
+  const target = mkdtempSync(join(tmpdir(), "nixi-target-"));
+  const path = join(target, "secret.mp4");
+  writeFileSync(path, "secret");
+  rmSync(job.directory, { recursive: true });
+  symlinkSync(target, job.directory, "dir");
+  job.files = [
+    { path: join(job.directory, "secret.mp4"), name: "secret.mp4", size: 6 },
+  ];
+  expect(() => q.file(job, 0)).toThrow(/capture folder/);
+  rmSync(job.directory);
+  mkdirSync(job.directory);
+  symlinkSync(path, join(job.directory, "secret.mp4"));
+  expect(() => q.file(job, 0)).toThrow(/symlink/);
+  rmSync(target, { recursive: true, force: true });
+});
+
 test("queue signal progress averages running jobs and ignores waiting or cancelled work", async () => {
   const q = setup();
   q.updateSettings({ ...q.settings, concurrency: 2 });

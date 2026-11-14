@@ -59,8 +59,12 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
       const path = relative(job.directory, file.path);
       if (path.startsWith("..") || isAbsolute(path))
         throw new Error("A capture file is outside its folder.");
+      const stat = lstatSync(file.path);
+      if (stat.isSymbolicLink() || !stat.isFile())
+        throw new Error("A capture file is not a regular file.");
       return { file, path };
     });
+    const from = job.directory;
     const target = createCaptureDirectory(dirname(job.directory), date);
     const updated: Job = {
       ...job,
@@ -71,7 +75,7 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
       })),
     };
     try {
-      renameSync(job.directory, target);
+      renameSync(from, target);
     } catch (error) {
       rmdirSync(target);
       throw error;
@@ -79,10 +83,12 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
     try {
       save(updated);
     } catch (error) {
-      renameSync(target, job.directory);
+      renameSync(target, from);
       throw error;
     }
-    changes.push({ id: job.id, from: job.directory, to: target });
+    // Keep any in-memory queue references in sync with the persisted record.
+    Object.assign(job, updated);
+    changes.push({ id: job.id, from, to: target });
   }
   return changes;
 }

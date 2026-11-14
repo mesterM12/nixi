@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Schedule } from "effect";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,15 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { toolPaths, subprocessEnv } from "./config";
 import { cookieBrowserSpec, cookieError } from "./browser-cookies";
 import type { Browser, CookieAccess, Options, VideoInfo } from "./types";
+import {
+  ProcessRunner,
+  ProcessRunnerLive,
+  ToolExecutionError,
+  isRetryableToolError,
+  type RunningProcess,
+} from "./effect/services";
+
+export type { RunningProcess } from "./effect/services";
 
 export const META = "NIXI_META:";
 export const PROGRESS = "NIXI_PROGRESS:";
@@ -99,10 +108,6 @@ export function downloadArgs(
   args.push("--", url);
   return args;
 }
-export type RunningProcess = {
-  done: Promise<{ code: number; stderr: string }>;
-  cancel: () => void;
-};
 export function runYtDlp(
   args: string[],
   onLine: (line: string) => void,
@@ -249,156 +254,241 @@ export function parseInfo(output: string): VideoInfo {
       : null,
   };
 }
+/**
+ * Effect-native preview program. It requires ProcessRunner so tests can supply
+ * a deterministic implementation without mocking Node's child-process module.
+ */
+const inspectVideoProgram = Effect.fn("inspectVideo")(
+  function* (
+    url: string,
+    options: Options,
+  ): Effect.fn.Return<VideoInfo, Error | ToolExecutionError, ProcessRunner> {
+    const lines: string[] = [];
+    const running = yield* ProcessRunner.use((runner) =>
+      runner.run(
+        toolPaths.ytDlp || "yt-dlp",
+        [
+          ...commonArgs(options),
+          "--no-playlist",
+          "--skip-download",
+          "--playlist-end",
+          "1",
+          "--dump-single-json",
+          "--",
+          url,
+        ],
+        (line) => {
+          if (line.startsWith("{")) lines.push(line);
+        },
+      ),
+    );
+    return yield* Effect.acquireUseRelease(
+      Effect.succeed(running),
+      (process) =>
+        Effect.tryPromise({
+          try: () => process.done,
+          catch: (error) =>
+            error instanceof Error ? error : new Error(String(error)),
+        }).pipe(
+          Effect.timeout("90 seconds"),
+          Effect.flatMap((result) =>
+            result.code === 0
+              ? Effect.try({
+                  try: () => {
+                    if (!lines.length)
+                      throw new Error("No video information was returned.");
+                    return parseInfo(lines.join("\n"));
+                  },
+                  catch: (error) =>
+                    error instanceof Error ? error : new Error(String(error)),
+                })
+              : Effect.fail(
+                  new ToolExecutionError({
+                    message: explainError(
+                      result.stderr,
+                      options.cookiesBrowser,
+                    ),
+                    retryable: /timed out|timeout|temporar|429|503|network/i.test(
+                      result.stderr,
+                    ),
+                  }),
+                ),
+          ),
+        ),
+      (process) =>
+        Effect.promise(async () => {
+          process.cancel();
+          await process.done.catch(() => {});
+        }),
+    );
+  },
+  Effect.withSpan("nixi.preview"),
+);
+
+export const inspectVideoEffect = (url: string, options: Options) =>
+  inspectVideoProgram(url, options).pipe(
+    Effect.retry({
+      schedule: Schedule.recurs(2),
+      while: isRetryableToolError,
+    }),
+  );
+
+/** Promise boundary used by Hono and the legacy callers. The Effect program
+ * remains separately exported for composition and layer-based tests. */
 export async function inspectVideo(
   url: string,
   options: Options,
   signal?: AbortSignal,
 ): Promise<VideoInfo> {
-  const lines: string[] = [];
-  const program = Effect.acquireUseRelease(
-    Effect.try({
-      try: () =>
-        runYtDlp(
-          [
-            ...commonArgs(options),
-            "--no-playlist",
-            "--skip-download",
-            "--playlist-end",
-            "1",
-            "--dump-single-json",
-            "--",
-            url,
-          ],
-          (line) => {
-            if (line.startsWith("{")) lines.push(line);
-          },
-        ),
-      catch: (error) =>
-        error instanceof Error ? error : new Error(String(error)),
-    }),
-    (running) =>
-      Effect.tryPromise({
-        try: () => running.done,
-        catch: (error) =>
-          error instanceof Error ? error : new Error(String(error)),
-      }).pipe(
-        Effect.timeout("90 seconds"),
-        Effect.flatMap((result) =>
-          result.code === 0
-            ? Effect.try({
-                try: () => {
-                  if (!lines.length)
-                    throw new Error("No video information was returned.");
-                  return parseInfo(lines.join("\n"));
-                },
-                catch: (error) =>
-                  error instanceof Error ? error : new Error(String(error)),
-              })
-            : Effect.fail(
-                new Error(explainError(result.stderr, options.cookiesBrowser)),
-              ),
-        ),
-      ),
-    (running) =>
-      Effect.promise(async () => {
-        running.cancel();
-        await running.done.catch(() => {});
-      }),
+  const program = inspectVideoEffect(url, options).pipe(
+    Effect.provide(ProcessRunnerLive(runTool)),
   );
   return Effect.runPromise(program, { signal });
 }
 
 // Simulated metadata forces yt-dlp's real cookie reader without a network
 // request or exporting cookie contents. Only this non-secret metadata hits disk.
+export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
+  function* (
+    browser: Browser,
+  ): Effect.fn.Return<CookieAccess, Error, ProcessRunner> {
+    if (browser === "none")
+      return {
+        browser,
+        ok: true,
+        count: 0,
+        message: "Browser cookies are turned off.",
+      };
+
+    const directory = yield* Effect.tryPromise({
+      try: () => mkdtemp(join(tmpdir(), "nixi-cookie-check-")),
+      catch: (error) =>
+        error instanceof Error ? error : new Error(String(error)),
+    });
+    return yield* Effect.acquireUseRelease(
+      Effect.succeed(directory),
+      (dir) =>
+        Effect.gen(function* () {
+          const path = join(dir, "check.json");
+          yield* Effect.tryPromise({
+            try: () =>
+              writeFile(
+                path,
+                JSON.stringify({
+                  id: "nixi-cookie-check",
+                  title: "Cookie access check",
+                  url: "https://example.invalid/nixi-cookie-check.mp4",
+                  webpage_url: "https://example.invalid/nixi-cookie-check.mp4",
+                  ext: "mp4",
+                  extractor: "generic",
+                }),
+                { mode: 0o600 },
+              ),
+            catch: (error) =>
+              error instanceof Error ? error : new Error(String(error)),
+          });
+          let count = 0;
+          const args = yield* Effect.try({
+            try: () => [
+              ...commonArgs({
+                cookiesBrowser: browser,
+                format: "video",
+                quality: "best",
+                playlist: false,
+                subtitles: false,
+              }),
+              "--simulate",
+              "--skip-download",
+              "--load-info-json",
+              path,
+            ],
+            catch: (error) =>
+              error instanceof Error ? error : new Error(String(error)),
+          });
+          const running = yield* ProcessRunner.use((runner) =>
+            runner.run(
+              toolPaths.ytDlp || "yt-dlp",
+              args,
+              (line) => {
+                const match = /Extracted (\d+) cookies/.exec(line);
+                if (match) count = Number(match[1]);
+              },
+              10000,
+            ),
+          );
+          const result = yield* Effect.acquireUseRelease(
+            Effect.succeed(running),
+            (process) =>
+              Effect.tryPromise({
+                try: () => process.done,
+                catch: (error) =>
+                  error instanceof Error ? error : new Error(String(error)),
+              }),
+            (process) =>
+              Effect.promise(async () => {
+                process.cancel();
+                await process.done.catch(() => {});
+              }),
+          );
+          if (result.code !== 0)
+            return {
+              browser,
+              ok: false,
+              count: 0,
+              message: explainError(result.stderr, browser),
+              permissionRequired:
+                /Operation not permitted|Permission denied|EACCES|EPERM/i.test(
+                  result.stderr,
+                ),
+              toolPath: toolPaths.ytDlp || undefined,
+              runtimePath: process.execPath,
+            };
+          return {
+            browser,
+            ok: count > 0,
+            count,
+            message:
+              count > 0
+                ? `Cookie access works. ${count} cookies loaded. A site's sign-in may still need refreshing in your browser.`
+                : "The cookie store is readable but empty. Open your browser, sign in to the video site, then check again.",
+          };
+        }),
+      () =>
+        Effect.tryPromise({
+          try: () => rm(directory, { recursive: true, force: true }),
+          catch: (error) =>
+            error instanceof Error ? error : new Error(String(error)),
+        }),
+    );
+  },
+);
+
 export async function checkCookieAccess(
   browser: Browser,
   signal?: AbortSignal,
 ): Promise<CookieAccess> {
-  if (browser === "none")
-    return {
-      browser,
-      ok: true,
-      count: 0,
-      message: "Browser cookies are turned off.",
-    };
-  const directory = await mkdtemp(join(tmpdir(), "nixi-cookie-check-"));
-  let running: RunningProcess | undefined;
-  let count = 0;
-  try {
-    const path = join(directory, "check.json");
-    await writeFile(
-      path,
-      JSON.stringify({
-        id: "nixi-cookie-check",
-        title: "Cookie access check",
-        url: "https://example.invalid/nixi-cookie-check.mp4",
-        webpage_url: "https://example.invalid/nixi-cookie-check.mp4",
-        ext: "mp4",
-        extractor: "generic",
+  const program = checkCookieAccessEffect(browser).pipe(
+    Effect.provide(ProcessRunnerLive(runTool)),
+    Effect.catch((error) =>
+      Effect.succeed({
+        browser,
+        ok: false,
+        count: 0,
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not check browser cookies.",
       }),
-      { mode: 0o600 },
-    );
-    const args = commonArgs({
-      cookiesBrowser: browser,
-      format: "video",
-      quality: "best",
-      playlist: false,
-      subtitles: false,
-    });
-    running = runYtDlp(
-      [...args, "--simulate", "--skip-download", "--load-info-json", path],
-      (line) => {
-        const match = /Extracted (\d+) cookies/.exec(line);
-        if (match) count = Number(match[1]);
-      },
-      10000,
-    );
-    const cancel = running.cancel;
-    signal?.addEventListener("abort", cancel, { once: true });
-    if (signal?.aborted) cancel();
-    let result;
-    try {
-      result = await running.done;
-    } finally {
-      signal?.removeEventListener("abort", cancel);
-    }
-    if (signal?.aborted) throw new Error("Cookie access check was cancelled.");
-    if (result.code !== 0) {
+    ),
+  );
+  return Effect.runPromise(program, { signal }).catch((error) => {
+    if (signal?.aborted)
       return {
         browser,
         ok: false,
         count: 0,
-        message: explainError(result.stderr, browser),
-        permissionRequired:
-          /Operation not permitted|Permission denied|EACCES|EPERM/i.test(
-            result.stderr,
-          ),
-        toolPath: toolPaths.ytDlp || undefined,
-        runtimePath: process.execPath,
+        message: "Cookie access check was cancelled.",
       };
-    }
-    return {
-      browser,
-      ok: count > 0,
-      count,
-      message:
-        count > 0
-          ? `Cookie access works. ${count} cookies loaded. A site's sign-in may still need refreshing in your browser.`
-          : "The cookie store is readable but empty. Open your browser, sign in to the video site, then check again.",
-    };
-  } catch (error) {
-    return {
-      browser,
-      ok: false,
-      count: 0,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Could not check browser cookies.",
-    };
-  } finally {
-    running?.cancel();
-    if (running) await running.done.catch(() => {});
-    await rm(directory, { recursive: true, force: true });
-  }
+    throw error;
+  });
 }

@@ -9,6 +9,7 @@ import { libraryView, parseLibraryQuery } from "./lib/library";
 import { root, toolPaths, subprocessEnv } from "./config";
 import { inspectVideo, checkCookieAccess } from "./engine";
 import { Queue } from "./queue";
+import { migrateCaptureFolders } from "./folders";
 import { Store } from "./store";
 import { options, parseUrls, settings, videoUrl } from "./validation";
 import type { Dependency, Snapshot } from "./types";
@@ -62,6 +63,10 @@ export function allowedRequest(
 }
 export function createApp(store = new Store(), webDir = join(root, "out")) {
   const queue = new Queue(store);
+  // Legacy folder migration is deliberately synchronous and happens before
+  // the server starts queue processing. A failure aborts app construction, so
+  // no download can begin with partially migrated history.
+  migrateCaptureFolders(queue.jobs, (job) => queue.store.save(job));
   const dependencies = {
     ytDlp: dependency(toolPaths.ytDlp, "--version"),
     ffmpeg: dependency(toolPaths.ffmpeg, "-version"),
@@ -369,8 +374,22 @@ export function createApp(store = new Store(), webDir = join(root, "out")) {
               404,
             );
           }
+          let opened;
+          try {
+            opened = queue.openFile(job, Number(match[3]));
+          } catch {
+            return json(
+              { error: "This file was moved or is no longer available." },
+              404,
+            );
+          }
           return new Response(
-            Readable.toWeb(createReadStream(file.path)) as ReadableStream,
+            Readable.toWeb(
+              createReadStream(opened.path, {
+                fd: opened.fd,
+                autoClose: true,
+              }),
+            ) as ReadableStream,
             {
               headers: {
                 ...headers,
