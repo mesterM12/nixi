@@ -354,13 +354,14 @@ export class Queue {
     const job = this.get(id);
     if (job.status !== "queued" && !activeStatuses.has(job.status))
       throw new Error("This download has already stopped.");
+    const previousStatus = job.status;
     job.status = "cancelled";
     job.speed = null;
     job.eta = null;
     try {
       this.save(job);
     } catch (error) {
-      job.status = activeStatuses.has(job.status) ? job.status : "queued";
+      job.status = previousStatus;
       throw error;
     }
     this.releaseKey(job);
@@ -379,6 +380,7 @@ export class Queue {
       throw new Error(
         "This video is already queued or already downloading with these options.",
       );
+    const previousStatus = job.status;
     job.status = "queued";
     job.error = null;
     job.progress = 0;
@@ -390,8 +392,7 @@ export class Queue {
     try {
       this.save(job);
     } catch (error) {
-      job.status = "failed";
-      job.error = null;
+      job.status = previousStatus;
       this.pending = this.pending.filter((pending) => pending !== id);
       this.activeKeys.delete(optionsKey(job.url, job.options));
       throw error;

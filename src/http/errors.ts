@@ -64,10 +64,9 @@ export const badRequest = (cause: unknown) =>
   new BadRequest({ message: messageOf(cause) });
 
 /**
- * The single error-to-status table for the HTTP API. Anything not listed is
- * an operation error and maps to 400, which is what every thrown error mapped
- * to before the Effect migration (validation, queue rules, tool failures,
- * Finder failures, malformed URIs).
+ * The single error-to-status table for the HTTP API. Known API tags retain
+ * their public status; unknown tagged failures and defects map to 500 so
+ * internal operation details are not presented as client errors.
  */
 const statusByTag: Readonly<Record<string, number>> = {
   Forbidden: 403,

@@ -157,7 +157,14 @@ export const runProcessEffect = Effect.fn("runProcess")(function* (
 > {
   return yield* withProcess(
     ProcessRunner.use((runner) =>
-      runner.run(executable, args, onLine, Duration.toMillis(timeout)),
+      runner.run(
+        executable,
+        args,
+        onLine,
+        Duration.isFinite(Duration.fromInputUnsafe(timeout))
+          ? Duration.toMillis(timeout)
+          : undefined,
+      ),
     ),
     (process) =>
       Effect.tryPromise({
