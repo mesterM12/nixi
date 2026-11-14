@@ -56,6 +56,14 @@ export type AppServices = {
   readonly lookupLimiter?: Layer.Layer<LookupLimiter>;
 };
 
+/** The application runtime has no required services or expected failures once
+ * its layers have been assembled. Keeping this alias concrete prevents `any`
+ * from leaking into callers and makes dependency injection type-safe. */
+type AppRuntime = ManagedRuntime.ManagedRuntime<
+  StaticAssets | AppState | Finder | MediaLookup | LookupLimiter | EventStreams,
+  never
+>;
+
 /** Maximum concurrent previews and cookie checks. */
 export const lookupLimit = 3;
 
@@ -69,7 +77,7 @@ export const lookupLimit = 3;
 function rollbackStartup(resources: {
   readonly store: { close(): void };
   readonly queue?: Queue;
-  readonly runtime?: ManagedRuntime.ManagedRuntime<any, any>;
+  readonly runtime?: AppRuntime;
 }): Promise<void> {
   const pending: Promise<unknown>[] = [];
   const attempt = (release: () => Promise<unknown> | void) => {
@@ -94,7 +102,7 @@ export function createApp(
   // Construction owns the store, queue and runtime until the returned app
   // takes over; a failure at any step releases whatever already exists.
   let queue: Queue | undefined;
-  let runtime: ManagedRuntime.ManagedRuntime<any, never> | undefined;
+  let runtime: AppRuntime | undefined;
   let snapshot!: () => Snapshot;
   try {
     queue = new Queue(store);
