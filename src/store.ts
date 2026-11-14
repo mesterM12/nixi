@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { chmodSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
 import { database, defaultDownloadDir } from "./config";
 import type { Job, Settings } from "./types";
 import { PersistedJobJson, PersistedSettingsJson } from "./effect/validation";
@@ -53,19 +53,31 @@ export class Store implements StorePort {
   private readSettings;
   private writeSettings;
   constructor(path = database) {
-    this.db = new DatabaseSync(path);
-    if (path !== ":memory:") chmodSync(path, 0o600);
-    this.db.exec(
-      "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL);",
-    );
-    this.upsert = this.db.prepare(
-      "INSERT INTO jobs(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-    );
-    this.deleteJob = this.db.prepare("DELETE FROM jobs WHERE id=?");
-    this.readSettings = this.db.prepare("SELECT data FROM settings WHERE id=1");
-    this.writeSettings = this.db.prepare(
-      "INSERT INTO settings(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-    );
+    const db = new DatabaseSync(path);
+    try {
+      if (path !== ":memory:") chmodSync(path, 0o600);
+      db.exec(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL);",
+      );
+      // SQLite creates these beside the main file in WAL mode. Keep all
+      // persistence artifacts private, not just the database itself.
+      if (path !== ":memory:") {
+        for (const sidecar of [`${path}-wal`, `${path}-shm`])
+          if (existsSync(sidecar)) chmodSync(sidecar, 0o600);
+      }
+      this.db = db;
+      this.upsert = db.prepare(
+        "INSERT INTO jobs(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+      );
+      this.deleteJob = db.prepare("DELETE FROM jobs WHERE id=?");
+      this.readSettings = db.prepare("SELECT data FROM settings WHERE id=1");
+      this.writeSettings = db.prepare(
+        "INSERT INTO settings(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+      );
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   }
   /** Stored rows that failed validation the last time they were read. */
   invalidRows: string[] = [];
