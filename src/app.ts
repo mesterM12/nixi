@@ -65,17 +65,27 @@ export function createApp(
   services: AppServices = {},
 ) {
   const queue = new Queue(store);
-  // Legacy folder migration is deliberately synchronous and happens before
-  // the server starts queue processing. A failure aborts app construction, so
-  // no download can begin with partially migrated history.
-  migrateCaptureFolders(queue.jobs, (job) => queue.store.save(job));
-  const dependencies = {
+  // Construction owns the queue and store until the returned app takes over.
+  // Keep that ownership explicit so a synchronous migration/layer failure does
+  // not leave the queue's executor resources (or the database) open.
+  let runtime: ManagedRuntime.ManagedRuntime<any, never> | undefined;
+  let snapshot!: () => Snapshot;
+  const rollback = () => {
+    void queue.shutdown().finally(() => store.close());
+    runtime = undefined;
+  };
+  try {
+    // Legacy folder migration is deliberately synchronous and happens before
+    // the server starts queue processing. A failure aborts app construction, so
+    // no download can begin with partially migrated history.
+    migrateCaptureFolders(queue.jobs, (job) => queue.store.save(job));
+    const dependencies = {
     ytDlp: dependency(toolPaths.ytDlp, "--version"),
     ffmpeg: dependency(toolPaths.ffmpeg, "-version"),
     ffprobe: dependency(toolPaths.ffprobe, "-version"),
     runtime: dependency(toolPaths.runtime, "--version"),
   };
-  const snapshot = (): Snapshot => ({
+  snapshot = (): Snapshot => ({
     jobs: queue.jobs,
     settings: queue.settings,
     system: {
@@ -94,7 +104,7 @@ export function createApp(
     AppState,
     AppState.of({ queue, snapshot, epoch: crypto.randomUUID() }),
   );
-  const runtime = ManagedRuntime.make(
+    runtime = ManagedRuntime.make(
     Layer.mergeAll(
       EventStreams.layer,
       StaticAssets.layer(webDir),
@@ -105,7 +115,11 @@ export function createApp(
   );
   // All layers are synchronous: build now so construction errors surface
   // from createApp, as before, rather than on the first request.
-  runtime.runSync(Effect.void);
+    runtime.runSync(Effect.void);
+  } catch (error) {
+    rollback();
+    throw error;
+  }
 
   const developmentOrigin =
     process.env.NODE_ENV === "development"
@@ -136,7 +150,7 @@ export function createApp(
    */
   const fetch = async (request: Request): Promise<Response> => {
     if (stopped) return json({ error: "nixi is stopping." }, 503);
-    const exit = await runtime.runPromiseExit(handle(request), {
+    const exit = await runtime!.runPromiseExit(handle(request), {
       signal: request.signal,
     });
     return Exit.isSuccess(exit) ? exit.value : causeResponse(exit.cause);
@@ -150,7 +164,7 @@ export function createApp(
       stopped = true;
       // Close SSE streams and cancel lookups first so clients see them end,
       // then drain downloads, then release the store and remaining layers.
-      await runtime.runPromise(
+      await runtime!.runPromise(
         Effect.all([
           EventStreams.use((streams) => streams.closeAll),
           LookupLimiter.use((limiter) => limiter.shutdown),
@@ -158,7 +172,7 @@ export function createApp(
       );
       await queue.shutdown();
       store.close();
-      await runtime.dispose();
+      await runtime!.dispose();
     },
   };
 }
