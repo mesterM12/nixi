@@ -69,11 +69,15 @@ function legacyFixture() {
   return { root, store, job };
 }
 
+/** History that cannot be written: the only migration failure that must stop
+ * startup. */
 function storeWithBrokenMigration() {
-  const { root, store, job } = legacyFixture();
-  mkdirSync(join(root, "elsewhere"));
-  symlinkSync(join(root, "elsewhere"), job.directory);
+  const { store, job } = legacyFixture();
+  mkdirSync(job.directory);
   store.save(job);
+  vi.spyOn(store, "save").mockImplementation(() => {
+    throw new Error("database is read-only");
+  });
   return store;
 }
 
@@ -102,19 +106,54 @@ test("missing legacy media does not block startup or hide surviving files", asyn
   }
 });
 
-test("a missing file cannot mask a symlink elsewhere in the same capture", () => {
-  const { root, store, job } = legacyFixture();
-  mkdirSync(job.directory);
-  const inside = join(job.directory, "linked");
-  symlinkSync(root, inside);
-  job.files = [
-    { name: "missing", path: join(job.directory, "missing"), size: 1 },
-    { name: "clip", path: join(inside, "clip"), size: 1 },
-  ];
-  store.save(job);
-  expect(() => createApp(store)).toThrow(/symlink/);
-  expect(store.db.isOpen).toBe(false);
-});
+test.each(["linked folder", "linked media"])(
+  "an unsafe legacy capture (%s) is left alone without blocking startup",
+  async (kind) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root, store, job } = legacyFixture();
+    const elsewhere = join(root, "elsewhere");
+    mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, "clip.mp3"), "private");
+    if (kind === "linked folder") symlinkSync(elsewhere, job.directory);
+    else {
+      mkdirSync(job.directory);
+      symlinkSync(join(elsewhere, "clip.mp3"), join(job.directory, "clip.mp3"));
+    }
+    // A missing file listed first must not hide the link after it.
+    job.files = ["missing.mp3", "clip.mp3"].map((name) => ({
+      name,
+      path: join(job.directory, name),
+      size: 7,
+    }));
+    store.save(job);
+    const healthy: Job = {
+      ...job,
+      id: "1b9f3c2e-1a2b-4c3d-8e9f-0123456789ab",
+      directory: join(root, "1b9f3c2e-1a2b-4c3d-8e9f-0123456789ab"),
+      createdAt: new Date(Date.parse(job.createdAt) + 1000).toISOString(),
+    };
+    mkdirSync(healthy.directory);
+    writeFileSync(join(healthy.directory, "ok.mp3"), "ok");
+    healthy.files = [
+      { name: "ok.mp3", path: join(healthy.directory, "ok.mp3"), size: 2 },
+    ];
+    store.save(healthy);
+
+    const app = createApp(store);
+    try {
+      expect(app.queue.get(job.id).directory).toBe(job.directory);
+      expect((await app.fetch(fileRequest(job.id, 1))).status).toBe(404);
+      expect(app.queue.get(healthy.id).directory).not.toBe(healthy.directory);
+      expect(await (await app.fetch(fileRequest(healthy.id, 0))).text()).toBe(
+        "ok",
+      );
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain(job.id);
+    } finally {
+      await app.shutdown();
+    }
+  },
+);
 
 test.each(["legacy", "dated"])("%s captures with canonical files under a linked download root still stream", async (kind) => {
   const { root, store, job } = legacyFixture();
@@ -140,7 +179,7 @@ test.each(["legacy", "dated"])("%s captures with canonical files under a linked 
 test("a failed startup migration closes the store and shuts the queue down", async () => {
   const shutdown = vi.spyOn(Queue.prototype, "shutdown");
   const store = storeWithBrokenMigration();
-  expect(() => createApp(store)).toThrow(/replaced by a symlink/);
+  expect(() => createApp(store)).toThrow(/read-only/);
   // The queue never started, so the store is released synchronously.
   expect(store.db.isOpen).toBe(false);
   expect(shutdown).toHaveBeenCalledTimes(1);
@@ -183,7 +222,7 @@ test("rollback failures are consumed instead of becoming unhandled rejections", 
   vi.spyOn(store, "close").mockImplementation(() => {
     throw new Error("close failed");
   });
-  expect(() => createApp(store)).toThrow(/replaced by a symlink/);
+  expect(() => createApp(store)).toThrow(/read-only/);
   await flush();
   expect(unhandled).toEqual([]);
 });
@@ -221,6 +260,45 @@ test("shutdown waits for an in-flight request before closing its dependencies", 
   await expect(request).resolves.toMatchObject({ status: 200 });
   await shutdown;
   expect(close).toHaveBeenCalledTimes(1);
+});
+
+test("a stalled request cannot keep downloads running during shutdown", async () => {
+  const store = new Store(":memory:");
+  let entered!: () => void;
+  const requestEntered = new Promise<void>((resolve) => (entered = resolve));
+  let release!: () => void;
+  const requestReleased = new Promise<void>((resolve) => (release = resolve));
+  const finder = Layer.succeed(
+    Finder,
+    Finder.of({
+      open: () =>
+        Effect.sync(entered).pipe(
+          Effect.andThen(Effect.promise(() => requestReleased)),
+        ),
+    }),
+  );
+  const app = createApp(store, undefined, { finder });
+  const request = app.fetch(
+    new Request("http://127.0.0.1:43174/api/cookies/permissions", {
+      method: "POST",
+      headers: { host: "127.0.0.1:43174", origin: "http://127.0.0.1:43174" },
+    }),
+  );
+  await requestEntered;
+  const queueShutdown = vi.spyOn(app.queue, "shutdown");
+  const shutdown = app.shutdown();
+  try {
+    // serveApp bounds the whole shutdown, so the queue must not wait its turn
+    // behind a request: yt-dlp would outlive the service.
+    await vi.waitFor(() => expect(queueShutdown).toHaveBeenCalledTimes(1));
+    await queueShutdown.mock.results[0].value;
+    expect(store.db.isOpen).toBe(true);
+  } finally {
+    release();
+    await request;
+    await shutdown;
+  }
+  expect(store.db.isOpen).toBe(false);
 });
 
 test("shutdown releases every resource even when an early step fails, once", async () => {

@@ -28,6 +28,12 @@ removes it only after the database row is saved. If the process crashes after
 the rename, the marker is replayed idempotently on restart. Replay validates
 the marker and its embedded job before renaming or saving. Missing media
 doesn't block migration: the original file indices are preserved and requests
-for deleted files return 404. Symlinks in a capture are still rejected.
+for deleted files return 404.
+
+The new folder names are cosmetic, so a capture that can't be moved safely
+(for example, one containing a symlink, or with a damaged marker) keeps its old
+folder. Its ID and the reason are logged and startup continues; symlinked files
+are still never served. Startup stops only if migrated history can't be saved.
+
 Constructor failures close the partially opened SQLite connection before the
 error is returned.
