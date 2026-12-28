@@ -1,6 +1,7 @@
 node_modules/
 raycast/node_modules/
 raycast/dist/
+/nixi-cli-*.tgz
 raycast/.raycast/
 raycast/raycast-env.d.ts
 logs/
