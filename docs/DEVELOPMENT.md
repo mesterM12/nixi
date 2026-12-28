@@ -18,7 +18,7 @@ Nixi has one local service and two clients. The browser and Raycast extension sh
 
 Next exports static files to `out/`; the download service serves them alongside the API. Production runs as one process. Effect stays on the server and out of the browser bundle. Effect 4.1.3 is used at side-effect boundaries: `Context.Service`/`Layer` provide dependencies, `Effect.gen`/`Effect.fn` compose programs, `Schedule` owns retry policy, and scoped effects own child-process cleanup. Legacy Promise APIs are kept only at Fetch/Hono and queue compatibility edges while migration proceeds.
 
-The local HTTP contract is documented in [`docs/API.md`](API.md).
+The local HTTP contract is documented in [`docs/API.md`](API.md). The test strategy, baseline timings and Effect testing patterns are documented in [`docs/TESTING-HANDOFF.md`](TESTING-HANDOFF.md).
 
 ## Run locally
 

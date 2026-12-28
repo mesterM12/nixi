@@ -130,6 +130,7 @@ Site support follows the installed yt-dlp version. Some links need a valid login
 
 - [API reference](docs/API.md)
 - [Development, architecture and tests](docs/DEVELOPMENT.md)
+- [Testing handoff and Effect testing patterns](docs/TESTING-HANDOFF.md)
 - [Troubleshooting, browser access and local data](docs/TROUBLESHOOTING.md)
 - [Brand, themes and generated assets](DESIGN.md)
 - [Reproduce these screenshots](docs/assets/README.md)
