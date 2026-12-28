@@ -3,13 +3,28 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { spawn } from "node:child_process";
 import {
-  inspectVideo,
+  inspectVideoEffect,
+  runTool,
   runYtDlp,
   downloadArgs,
   parseInfo,
   explainError,
-  checkCookieAccess,
+  checkCookieAccessEffect,
 } from "../../src/engine";
+import { Effect, Exit } from "effect";
+import { ProcessRunnerLive } from "../../src/effect/services";
+
+const runner = ProcessRunnerLive(runTool);
+const inspectVideo = (url: string, options: typeof opts, signal?: AbortSignal) =>
+  Effect.runPromise(
+    inspectVideoEffect(url, options).pipe(Effect.provide(runner)),
+    { signal },
+  );
+const checkCookieAccess = (browser: "none" | "firefox") =>
+  Effect.runPromise(
+    checkCookieAccessEffect(browser).pipe(Effect.provide(runner)),
+  );
+
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 vi.mock("../../src/config", () => ({
   toolPaths: {
@@ -159,9 +174,10 @@ test("cookie diagnostics cancel their process when the caller disconnects", asyn
     queueMicrotask(() => controller.abort());
     return value as never;
   });
-  expect(await checkCookieAccess("firefox", controller.signal)).toMatchObject({
-    ok: false,
-    message: "Cookie access check was cancelled.",
-  });
+  const exit = await Effect.runPromiseExit(
+    checkCookieAccessEffect("firefox").pipe(Effect.provide(runner)),
+    { signal: controller.signal },
+  );
+  expect(Exit.hasInterrupts(exit)).toBe(true);
   expect(kill).toHaveBeenCalledWith(-value.pid, "SIGTERM");
 });

@@ -108,25 +108,26 @@ const decodeJson = <S extends Schema.ConstraintDecoder<unknown>>(
     ),
   );
 
-const decodeMeta = (payload: string): Effect.Effect<MetaValue, unknown> =>
-  Effect.gen(function* () {
-    const fields = payload.split("\t");
-    if (fields.length !== 3)
-      return yield* Effect.fail(
-        new Error("META message must contain title, site, and thumbnail."),
-      );
-    const values: unknown[] = [];
-    for (const field of fields)
-      values.push(
-        yield* decodeJson(
-          Schema.NullOr(Schema.String),
-          field === "NA" ? "null" : field,
-        ),
-      );
-    return yield* Effect.fromResult(
-      Schema.decodeUnknownResult(MetaMessage)(values),
+const decodeMeta = Effect.fnUntraced(function* (
+  payload: string,
+): Effect.fn.Return<MetaValue, unknown> {
+  const fields = payload.split("\t");
+  if (fields.length !== 3)
+    return yield* Effect.fail(
+      new Error("META message must contain title, site, and thumbnail."),
     );
-  });
+  const values: unknown[] = [];
+  for (const field of fields)
+    values.push(
+      yield* decodeJson(
+        Schema.NullOr(Schema.String),
+        field === "NA" ? "null" : field,
+      ),
+    );
+  return yield* Effect.fromResult(
+    Schema.decodeUnknownResult(MetaMessage)(values),
+  );
+});
 
 /**
  * Download queue.

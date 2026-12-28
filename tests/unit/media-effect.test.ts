@@ -1,7 +1,6 @@
 import { Effect, Exit, Layer, Schedule } from "effect";
 import { expect, test } from "vitest";
 import {
-  MediaCancelledError,
   MediaConversionError,
   MediaFileError,
   MediaFiles,
@@ -14,7 +13,6 @@ import {
   conversionArgs,
   normalizeMp4Effect,
   prepareOriginalEffect,
-  runConversion,
   type MediaServices,
   type MediaStream,
 } from "../../src/media";
@@ -147,13 +145,17 @@ function world(
     ),
   );
 
-  const run = <A, E>(effect: Effect.Effect<A, E, MediaServices>) =>
+  const run = <A, E>(
+    effect: Effect.Effect<A, E, MediaServices>,
+    signal?: AbortSignal,
+  ) =>
     Effect.runPromiseExit(
       effect.pipe(
         Effect.provide(layer),
         // Deterministic: no backoff delays in unit tests.
         Effect.provideService(MediaProbeRetryPolicy, Schedule.recurs(2)),
       ),
+      { signal },
     );
 
   return {
@@ -162,7 +164,6 @@ function world(
     cancels,
     renames,
     removed,
-    layer,
     run,
     executables: () => calls.map((c) => c.executable),
     leftoverTemps: () => [...files.keys()].filter((p) => p.includes(".nixi-")),
@@ -377,7 +378,7 @@ test("missing media tools fail before any process starts", async () => {
   expect(media.calls).toEqual([]);
 });
 
-test("cancelling a conversion stops ffmpeg, removes the temp and rejects as cancelled", async () => {
+test("cancelling a conversion stops ffmpeg, removes the temp and reports interruption", async () => {
   let started!: () => void;
   const running = new Promise<void>((resolve) => (started = resolve));
   const media = world(
@@ -390,62 +391,39 @@ test("cancelling a conversion stops ffmpeg, removes the temp and rejects as canc
       },
     },
   );
-  const conversion = runConversion(
-    normalizeMp4Effect("/v/clip.webm", () => {}).pipe(
-      Effect.provideService(MediaProbeRetryPolicy, Schedule.recurs(0)),
-    ),
-    media.layer,
+  const controller = new AbortController();
+  const conversion = media.run(
+    normalizeMp4Effect("/v/clip.webm", () => {}),
+    controller.signal,
   );
   await running;
   expect(media.leftoverTemps()).toEqual(["/v/.nixi-temp-1.mp4"]);
-  conversion.cancel();
-  const error = await conversion.done.catch((e: unknown) => e);
-  expect(error).toBeInstanceOf(MediaCancelledError);
-  expect((error as Error).message).toBe("MP4 conversion cancelled.");
+  controller.abort();
+  expect(Exit.hasInterrupts(await conversion)).toBe(true);
   expect(media.cancels).toContain(FFMPEG);
   expect(media.leftoverTemps()).toEqual([]);
   expect(media.renames).toEqual([]);
   expect(media.files.get("/v/clip.webm")).toBe(vp9);
 });
 
-test("cancelling before work starts rejects as cancelled without running tools", async () => {
+test("an immediate interruption leaves no conversion output", async () => {
   const media = world({ "/v/clip.webm": vp9 });
-  const conversion = runConversion(
+  const controller = new AbortController();
+  const conversion = media.run(
     normalizeMp4Effect("/v/clip.webm", () => {}),
-    media.layer,
+    controller.signal,
   );
-  conversion.cancel();
-  await expect(conversion.done).rejects.toThrow("cancelled");
+  controller.abort();
+  expect(Exit.hasInterrupts(await conversion)).toBe(true);
   expect(media.renames).toEqual([]);
   expect(media.leftoverTemps()).toEqual([]);
 });
 
-test("the Promise boundary resolves results and rejects with typed media errors", async () => {
-  const ok = world({ "/v/clip.mp4": h264() });
-  await expect(
-    runConversion(
-      normalizeMp4Effect("/v/clip.mp4", () => {}),
-      ok.layer,
-    ).done,
-  ).resolves.toEqual({ code: 0, stderr: "", filePath: "/v/clip.mp4" });
-
-  const broken = world({});
-  const rejected = await runConversion(
-    normalizeMp4Effect("/v/missing.mp4", () => {}),
-    broken.layer,
-  ).done.catch((e: unknown) => e);
-  expect(rejected).toBeInstanceOf(MediaProbeError);
-  expect(rejected).toBeInstanceOf(Error);
-  expect((rejected as Error).message).toMatch(/^MP4 compatibility failed/);
-
-  // Cancelling a finished conversion is a harmless no-op.
-  const finished = runConversion(
-    normalizeMp4Effect("/v/clip.mp4", () => {}),
-    ok.layer,
+test("a missing file fails with an actionable probe error", async () => {
+  const media = world({});
+  const error = failure(
+    await media.run(normalizeMp4Effect("/v/missing.mp4", () => {})),
   );
-  await finished.done;
-  expect(() => finished.cancel()).not.toThrow();
-  await expect(finished.done).resolves.toMatchObject({
-    filePath: "/v/clip.mp4",
-  });
+  expect(error).toBeInstanceOf(MediaProbeError);
+  expect(error.message).toMatch(/^MP4 compatibility failed/);
 });

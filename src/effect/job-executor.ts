@@ -1,6 +1,6 @@
 import { Context, Effect, Exit, Layer } from "effect";
 import { toolPaths } from "../config";
-import { downloadArgs } from "../engine";
+import { downloadArgs, YT_DLP_MISSING } from "../engine";
 import {
   MediaLive,
   normalizeMp4Effect,
@@ -20,9 +20,6 @@ import {
 } from "./services";
 
 export type DownloadError = ToolSpawnError | ToolExecutionError;
-
-const YT_DLP_MISSING =
-  "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.";
 
 /**
  * The work a queued job performs. `Queue` owns ordering, slots, persistence,
