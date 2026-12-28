@@ -4,12 +4,13 @@
 
 <p align="center">
   A local video and audio collector for your Mac.<br />
-  Paste a link in the web panel, or send it from Raycast. Nixi takes it from there.
+  Send a link from the web panel, Raycast or your terminal. Nixi takes it from there.
 </p>
 
 <p align="center">
   <a href="#get-started">Get started</a> ·
   <a href="#from-raycast">Raycast</a> ·
+  <a href="#cli-and-agent-skill">CLI &amp; agent skill</a> ·
   <a href="#pick-your-deck">Themes</a> ·
   <a href="#made-to-play-on-your-mac">Formats</a> ·
   <a href="docs/DEVELOPMENT.md">Development</a>
@@ -23,7 +24,7 @@ _Phosphor, the default deck. Screenshots show the real interface with an isolate
 
 - **One link or a whole haul.** Capture individual videos, batches, playlists and multi-video posts. YouTube, Instagram, TikTok, Vimeo and other [yt-dlp-supported sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md) share one queue.
 - **Video, audio, yours to keep.** Save a QuickTime-compatible MP4, keep the original, or extract MP3, M4A, Opus, FLAC or WAV audio. Choose a video resolution from 480p through 4K, or the best available.
-- **Two ways in. One collection.** The web panel and Raycast use the same background service, preferences, download queue and history. Downloads continue after you close either interface.
+- **One collection.** The web panel, Raycast and CLI share preferences, a download queue and history. The background service keeps downloading after you close them.
 - **A place for every capture.** Folders use the local date and a daily index: `2026-11-10_001`, `2026-11-10_002`, and so on. Find a saved file, reveal it in Finder, or retry an interrupted download.
 - **Bring your browser session.** Choose signed-in browser cookies when a site needs them, including Zen and Safari. Check access before capturing.
 
@@ -70,6 +71,46 @@ Once imported, the built commands remain available after you stop the developmen
 | **Nixi: Open Panel**    | Open the full web interface.                                                              | `nixi`         |
 
 Capture a link and get back to what you were doing. Batch capture and playlists live inside **Capture**; history lives inside **Queue**. The keywords above are search terms, not assigned hotkeys. Set personal aliases and hotkeys in **Raycast Settings → Extensions**.
+
+## CLI and agent skill
+
+After [setup](#get-started), check the running service from the project folder:
+
+```sh
+pnpm --silent run cli status
+node bin/nixi.mjs --help
+```
+
+The CLI connects only to `127.0.0.1`, on port `43174` by default. Set `NIXI_PORT` to match a different local service port, such as `43175` for development. If unset, the CLI also honors `GRABBY_PORT`.
+
+To use `nixi` from any folder, link the executable. The last two lines also install the optional [Nixi skill](skills/nixi/SKILL.md) for agents that read `~/.agents/skills`.
+
+```sh
+mkdir -p ~/.local/bin
+ln -s "$PWD/bin/nixi.mjs" ~/.local/bin/nixi
+mkdir -p ~/.agents/skills
+ln -s "$PWD/skills/nixi" ~/.agents/skills/nixi
+```
+
+Keep the checkout and its dependencies in place. Include `~/.local/bin` in your shell’s and agent’s `PATH`, and make sure Node.js 24 or newer is available outside the checkout.
+
+For a standalone client package, run `pnpm run pack:cli`. It produces `nixi-cli-<version>.tgz` with the executable and the same skill, without the app or a second service. Install the tarball in another project with `pnpm add /path/to/nixi-cli-<version>.tgz` and run `pnpm exec nixi --help`. The skill is in `node_modules/nixi-cli/skills/nixi`.
+
+### From link to saved file
+
+Replace the example URL with your link and `ID` with an `id` from the capture response:
+
+```sh
+nixi preview 'https://example.com/video'
+nixi capture 'https://example.com/video' --format mp3
+nixi wait ID --timeout 300
+```
+
+`preview` reads metadata without queuing a download. `capture` returns `jobs` and a count of `skipped` duplicates. Run `wait` for each job to get its final status and saved `paths`. A timeout leaves the download running. Check `nixi job ID` or wait again instead of submitting another capture.
+
+Use `nixi list --filter active` to see the queue and `nixi defaults` to see shared preferences. Capture flags apply only to that request. To change future captures, use `nixi defaults set`. See `nixi <command> --help` for options.
+
+Except for help and version output, results go to stdout as one compact JSON object. Diagnostics go to stderr. Exit codes are `0` for success, `1` for runtime errors or an unsuccessful wait, and `2` for invalid usage. If a job fails or is cancelled, `wait` still prints the job JSON before exiting `1`. For failed jobs, `job` and `wait` include a best-effort `errorCategory` (`access`, `unavailable`, or `unknown`) instead of raw errors that may contain private links.
 
 ## Pick your deck
 
@@ -126,7 +167,7 @@ Site support follows the installed yt-dlp version. Some links need a valid login
 
 ## Under the hood
 
-**React + Next.js + shadcn/ui** for the panel. **Node + SQLite** for one local service. **yt-dlp + ffmpeg** for capture. **Effect 4** scopes preview execution and cleanup. All media stays in your chosen download folder; the service listens on the Mac’s loopback address.
+**React + Next.js + shadcn/ui** for the panel. **Node + SQLite** for one local service. **yt-dlp + ffmpeg** for capture. **Effect 4** powers the CLI and scopes preview execution and cleanup. All media stays in your chosen download folder; the service listens on the Mac’s loopback address.
 
 - [API reference](docs/API.md)
 - [Development, architecture and tests](docs/DEVELOPMENT.md)

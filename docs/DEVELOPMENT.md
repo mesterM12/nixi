@@ -2,7 +2,7 @@
 
 [← Back to Nixi](../README.md)
 
-Nixi has one local service and two clients. The browser and Raycast extension share a queue, preferences and SQLite history. Downloads belong to the service and continue independently of either interface.
+Nixi has one local service and three clients. The web panel, Raycast extension and CLI share a queue, preferences and SQLite history. The service keeps downloading after clients exit.
 
 ## Stack
 
@@ -16,7 +16,7 @@ Nixi has one local service and two clients. The browser and Raycast extension sh
 | Tests             | Vitest, Testing Library, V8 coverage and Playwright Chromium                    |
 | Toolchain         | pnpm workspace dependencies; mise for runtimes, download tools and asset tools  |
 
-Next exports static files to `out/`; the download service serves them alongside the API. Production runs as one process. Effect stays on the server and out of the browser bundle. Effect 4.1.3 is used at side-effect boundaries: `Context.Service`/`Layer` provide dependencies, `Effect.gen`/`Effect.fn` compose programs, `Schedule` owns retry policy, and scoped effects own child-process cleanup. Legacy Promise APIs are kept only at Fetch/Hono and queue compatibility edges while migration proceeds.
+Next exports static files to `out/`; the download service serves them alongside the API. Production runs as one process. The service and CLI use Effect; the browser bundle does not. Effect 4.1.3 is used at side-effect boundaries: `Context.Service`/`Layer` provide dependencies, `Effect.gen`/`Effect.fn` compose programs, `Schedule` owns retry policy, and scoped effects own child-process cleanup. Legacy Promise APIs are kept only at Fetch/Hono and queue compatibility edges while migration proceeds.
 
 The local HTTP contract is documented in [`docs/API.md`](API.md). The test strategy, baseline timings and Effect testing patterns are documented in [`docs/TESTING-HANDOFF.md`](TESTING-HANDOFF.md).
 
@@ -36,6 +36,8 @@ mise exec -- pnpm run dev
 
 The development service isolates its history and downloads from the installed app. To serve a production export manually, run `mise exec -- pnpm run build`, then `mise exec -- pnpm start`. Stop the installed service first, or select another `NIXI_PORT`.
 
+To point the [CLI](../README.md#cli-and-agent-skill) at the development service instead of the installed app, run `NIXI_PORT=43175 pnpm --silent run cli status`. The CLI integration tests start their own loopback servers.
+
 For Raycast development:
 
 ```sh
@@ -50,6 +52,8 @@ The internal extension package remains named `grabby` to update existing install
 | ------------------------ | -------------------------------------------------------------------------------------------------------- |
 | `app/`                   | Next entry point, layout and visual styles                                                               |
 | `src/components/nixi/`   | Capture composer, collection, preferences and details                                                    |
+| `src/cli/`               | Effect CLI commands, loopback client and JSON output                                                     |
+| `skills/nixi/SKILL.md`   | Agent workflow shipped with the CLI by `pnpm run pack:cli`                                              |
 | `src/app.ts`             | `createApp`: Fetch/Hono handler, request guard, runtime and shutdown                                     |
 | `src/http/`              | Effect HTTP routes, typed router, error-to-status table, Finder/media/lookup-limiter/SSE/static services |
 | `src/queue.ts`           | Queue ordering, deduplication, state and cancellation                                                    |

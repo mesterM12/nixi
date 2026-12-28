@@ -1,5 +1,6 @@
 import type { Job, Options, Snapshot } from "../types";
-export type Filter = "all" | "active" | "completed" | "failed";
+export const filters = ["all", "active", "completed", "failed"] as const;
+export type Filter = (typeof filters)[number];
 export type LibraryQuery = {
   filter: Filter;
   search: string;
@@ -16,9 +17,9 @@ export type Library = Omit<Snapshot, "jobs"> & {
 export const isActive = (job: Pick<Job, "status">) =>
   ["queued", "extracting", "downloading", "processing"].includes(job.status);
 export function parseLibraryQuery(params: URLSearchParams): LibraryQuery {
-  const filter = params.get("filter") || "all";
-  if (!["all", "active", "completed", "failed"].includes(filter))
-    throw new Error("Invalid collection filter.");
+  const value = params.get("filter") || "all";
+  const filter = filters.find((item) => item === value);
+  if (!filter) throw new Error("Invalid collection filter.");
   const offset = Number(params.get("offset") || 0),
     limit = Number(params.get("limit") || 50);
   if (
@@ -30,7 +31,7 @@ export function parseLibraryQuery(params: URLSearchParams): LibraryQuery {
   )
     throw new Error("Use a valid page size between 1 and 100.");
   return {
-    filter: filter as Filter,
+    filter,
     search: (params.get("search") || "").slice(0, 500).toLowerCase(),
     offset,
     limit,
