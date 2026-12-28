@@ -9,7 +9,7 @@ export function cookieBrowserSpec(
   browser: Browser,
   home = environmentValue("BROWSER_HOME") || homedir(),
 ): string | null {
-  if (browser === "none") return null;
+  if (browser === "none" || browser === "zen-youtube") return null;
   if (browser === "zen") {
     const roots = ["zen", "Zen"].map((name) =>
       join(home, "Library/Application Support", name),
@@ -41,7 +41,7 @@ export function cookieError(stderr: string, browser?: Browser): string | null {
   if (permission && safari)
     return "macOS blocked access to Safari cookies. In System Settings → Privacy & Security → Full Disk Access, allow nixi's download tool (yt-dlp). Use Check cookie access to reveal the exact tool and test again. You can also choose Zen instead.";
   const label =
-    browser === "zen"
+    browser === "zen" || browser === "zen-youtube"
       ? "Zen"
       : browser === "firefox"
         ? "Firefox"

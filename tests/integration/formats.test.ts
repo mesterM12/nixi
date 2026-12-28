@@ -9,7 +9,7 @@ import {
 import { join, basename } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { setTimeout as sleep } from "node:timers/promises";
+import { waitFor } from "../fixtures/wait";
 import { formatCases, formatMedia } from "../fixtures/format-media";
 import { macosMediaChecker } from "../fixtures/macos-media";
 import { testServer } from "../fixtures/server";
@@ -71,17 +71,13 @@ for (const entry of formatCases)
     });
     expect(response.status).toBe(201);
     const id = (await response.json()).jobs[0].id;
-    const deadline = Date.now() + 25_000;
-    let job: Job;
-    do {
-      job = app.queue.get(id);
-      if (
-        ["completed", "failed", "cancelled"].includes(job.status) &&
-        app.queue.active === 0
-      )
-        break;
-      await sleep(50);
-    } while (Date.now() < deadline);
+    const job = await waitFor(
+      () => app.queue.get(id),
+      (value) =>
+        ["completed", "failed", "cancelled"].includes(value.status) &&
+        app.queue.active === 0,
+      { message: `Format fixture timed out: ${entry.name}` },
+    );
     expect(job.error, job.logs).toBeNull();
     expect(job.status).toBe("completed");
     expect(basename(job.directory)).toMatch(/^\d{4}-\d{2}-\d{2}_\d{3,}$/);

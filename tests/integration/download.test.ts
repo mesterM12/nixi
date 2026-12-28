@@ -5,7 +5,7 @@ const spawnCommand = (
   args: string[],
   options: Parameters<typeof spawnSync>[2],
 ) => spawnSync(args[0], args.slice(1), options);
-import { setTimeout as sleep } from "node:timers/promises";
+import { waitFor } from "../fixtures/wait";
 import { test, expect } from "vitest";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -84,18 +84,14 @@ test.skipIf(!toolPaths.ytDlp || !toolPaths.ffmpeg || !toolPaths.ffprobe)(
         headers: { Origin: base, "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
-    const wait = async (id: string) => {
-      for (let i = 0; i < 160; i++) {
-        const job = app.queue.get(id);
-        if (
+    const wait = (id: string) =>
+      waitFor(
+        () => app.queue.get(id),
+        (job) =>
           ["completed", "failed", "cancelled"].includes(job.status) &&
-          app.queue.active === 0
-        )
-          return job;
-        await sleep(100);
-      }
-      throw new Error("Fixture download timed out");
-    };
+          app.queue.active === 0,
+        { message: "Fixture download timed out" },
+      );
     try {
       const preview = await request("/api/info", "POST", {
         url: source + "/one.mp4",
@@ -200,12 +196,25 @@ test.skipIf(!toolPaths.ytDlp || !toolPaths.ffmpeg || !toolPaths.ffprobe)(
         url: source + "/slow.mp4",
       });
       const slowJob = (await slow.json()).jobs[0] as Job;
-      await sleep(500);
+      // "downloading" is set by yt-dlp's before_dl META line, so the child
+      // process is running and streaming the never-ending response. (The
+      // queue sets "extracting" before the process is even spawned.)
+      await waitFor(
+        () => app.queue.get(slowJob.id),
+        (job) => job.status === "downloading",
+        { message: "Slow fixture never started downloading" },
+      );
+      expect(app.queue.active).toBe(1);
       expect(
         (await request(`/api/jobs/${slowJob.id}/cancel`, "POST")).status,
       ).toBe(200);
+      // `wait` also requires `active === 0`: the job's slot is released only
+      // after its yt-dlp process has exited.
       await wait(slowJob.id);
-      expect(app.queue.get(slowJob.id).status).toBe("cancelled");
+      const cancelled = app.queue.get(slowJob.id);
+      expect(cancelled.status).toBe("cancelled");
+      expect(cancelled.speed).toBeNull();
+      expect(app.queue.active).toBe(0);
       const foreign = await fetch(base + "/api/history/clear", {
         method: "POST",
         headers: { Origin: "https://evil.test" },

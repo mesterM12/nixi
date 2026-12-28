@@ -2,6 +2,22 @@
 
 [← Back to Nixi](../README.md)
 
+## Filesystem security model
+
+Nixi only serves regular files beneath a real capture directory. Symlinks,
+FIFOs and other special files, and files with multiple hard links are rejected.
+Parent symlinks are followed only when POSIX ownership and mode bits indicate
+that another user cannot replace entries. macOS uses `O_NOFOLLOW_ANY`; Linux
+uses `O_NOFOLLOW` plus descriptor identity checks. Other platforms have weaker
+fallbacks because Node has no `openat`/`O_BENEATH` API.
+
+This protects against untrusted filesystem users, not the current user or root,
+who can alter or read files directly. POSIX checks do not inspect ACLs or all
+network-filesystem behavior. SQLite sidecars rely on the permissions of the
+application data directory and are not an independent security boundary.
+Restrict that directory and do not treat documentation as a fix for unsafe
+permissions or a compromised host.
+
 ## Browser cookies
 
 Choose **More options → Cookies from** for one capture, or **Preferences → Default browser cookies** for future captures. Use a browser where you are signed in to the source site.
@@ -10,7 +26,9 @@ Choose **More options → Cookies from** for one capture, or **Preferences → D
 
 ### Zen
 
-Choose **Zen** directly. Nixi passes Zen's own Firefox-compatible profile root to yt-dlp: `~/Library/Application Support/zen`, with `Zen` as a case fallback. yt-dlp reads the most recently active cookie database, including containers. Nixi does not substitute an unrelated Firefox profile.
+Choose **Zen (YouTube only)** to use Zen for YouTube previews, audio and video in both the dashboard and Raycast. Other links in the same batch stay signed out. Choose **No browser** to opt out for a capture. If a signed-out YouTube capture failed, choose **Retry with Zen** in either queue to keep the original folder and format. Ordinary **Retry** keeps the original cookie choice.
+
+Choose **Zen** to use it for all supported sites. Nixi passes Zen's own Firefox-compatible profile root to yt-dlp: `~/Library/Application Support/zen`, with `Zen` as a case fallback. yt-dlp reads the most recently active cookie database, including containers. Nixi does not substitute an unrelated Firefox profile.
 
 If no profile is found, open Zen, visit the source site and sign in, then check cookie access again.
 

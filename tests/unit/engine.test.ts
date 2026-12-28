@@ -3,13 +3,28 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { spawn } from "node:child_process";
 import {
-  inspectVideo,
+  inspectVideoEffect,
+  runTool,
   runYtDlp,
   downloadArgs,
   parseInfo,
   explainError,
-  checkCookieAccess,
+  checkCookieAccessEffect,
 } from "../../src/engine";
+import { Effect, Exit } from "effect";
+import { ProcessRunnerLive } from "../../src/effect/services";
+
+const runner = ProcessRunnerLive(runTool);
+const inspectVideo = (url: string, options: typeof opts, signal?: AbortSignal) =>
+  Effect.runPromise(
+    inspectVideoEffect(url, options).pipe(Effect.provide(runner)),
+    { signal },
+  );
+const checkCookieAccess = (browser: "none" | "firefox") =>
+  Effect.runPromise(
+    checkCookieAccessEffect(browser).pipe(Effect.provide(runner)),
+  );
+
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 vi.mock("../../src/config", () => ({
   toolPaths: {
@@ -56,15 +71,18 @@ test("engine drains fragmented stdout/stderr and ignores cancel after close", as
   processHandle.cancel();
   expect(kill).not.toHaveBeenCalled();
 });
-test("preview uses Effect to release its process on success", async () => {
+test("preview accepts valid yt-dlp metadata and derives format heights", async () => {
   const value = child();
   const pending = inspectVideo("https://example.com", opts);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  value.stdout.write('{"title":"Preview","formats":[{"height":720}]}\n');
+  value.stdout.write(
+    '{"title":"Preview","uploader":"Creator","formats":[{"height":720},{"height":1080},{"height":720}]}\n',
+  );
   value.emit("close", 0);
   await expect(pending).resolves.toMatchObject({
     title: "Preview",
-    heights: [720],
+    uploader: "Creator",
+    heights: [1080, 720],
   });
 });
 test("aborted preview terminates its process group and waits for closure", async () => {
@@ -80,6 +98,19 @@ test("aborted preview terminates its process group and waits for closure", async
   controller.abort();
   await rejection;
   expect(kill).toHaveBeenCalledWith(-value.pid, "SIGTERM");
+});
+test("preview rejects malformed yt-dlp metadata as a typed tool error", async () => {
+  const value = child();
+  const pending = inspectVideo("https://example.com", opts);
+  const rejection = expect(pending).rejects.toMatchObject({
+    _tag: "ToolExecutionError",
+    message: "yt-dlp returned invalid video information.",
+    retryable: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  value.stdout.write('{"title":42,"formats":"not-an-array"}\n');
+  value.emit("close", 0);
+  await rejection;
 });
 test("preview errors and missing metadata stay actionable", async () => {
   for (const [code, stderr, message] of [
@@ -143,9 +174,10 @@ test("cookie diagnostics cancel their process when the caller disconnects", asyn
     queueMicrotask(() => controller.abort());
     return value as never;
   });
-  expect(await checkCookieAccess("firefox", controller.signal)).toMatchObject({
-    ok: false,
-    message: "Cookie access check was cancelled.",
-  });
+  const exit = await Effect.runPromiseExit(
+    checkCookieAccessEffect("firefox").pipe(Effect.provide(runner)),
+    { signal: controller.signal },
+  );
+  expect(Exit.hasInterrupts(exit)).toBe(true);
   expect(kill).toHaveBeenCalledWith(-value.pid, "SIGTERM");
 });

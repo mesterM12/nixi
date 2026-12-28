@@ -1,5 +1,5 @@
 import { testServer } from "../fixtures/server";
-import { setTimeout as sleep } from "node:timers/promises";
+import { waitFor } from "../fixtures/wait";
 import { expect, test } from "vitest";
 import { createApp } from "../../src/app";
 import { Store } from "../../src/store";
@@ -56,8 +56,11 @@ test("library is compact, paginated and conditionally cached; event subscription
     expect((await fetch(base + "/api/library?limit=100000")).status).toBe(400);
     controller.abort();
     await reader.cancel().catch(() => {});
-    for (let i = 0; i < 20 && app.queue.subscriberCount; i++) await sleep(20);
-    expect(app.queue.subscriberCount).toBe(0);
+    await waitFor(
+      () => app.queue.subscriberCount,
+      (count) => count === 0,
+      { timeout: 500, message: "SSE subscriber did not clean up" },
+    );
   } finally {
     controller.abort();
     server.stop();

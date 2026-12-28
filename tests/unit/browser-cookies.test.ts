@@ -13,6 +13,9 @@ import { cookieBrowserSpec, cookieError } from "../../src/browser-cookies";
 import { options } from "../../src/validation";
 import { browserChoices } from "../../src/lib/choices";
 import { browsers } from "../../src/types";
+import { downloadArgs, inspectVideoEffect } from "../../src/engine";
+import { ProcessRunnerLive } from "../../src/effect/services";
+import { Effect } from "effect";
 const homes: string[] = [];
 afterEach(() => {
   for (const home of homes.splice(0))
@@ -31,6 +34,41 @@ test("Zen uses its own profile root through the Firefox cookie reader", () => {
   expect(cookieBrowserSpec("zen", directory)).toBe(`firefox:${profile}`);
   expect(cookieBrowserSpec("none", directory)).toBeNull();
   expect(cookieBrowserSpec("chrome", directory)).toBe("chrome");
+});
+test("the saved YouTube-only choice scopes preview and download arguments to YouTube", async () => {
+  const directory = home();
+  const profile = join(directory, "Library/Application Support/zen");
+  mkdirSync(profile, { recursive: true });
+  vi.stubEnv("NIXI_BROWSER_HOME", directory);
+  const defaults = options(
+    { cookiesBrowser: "zen-youtube" },
+    {
+      cookiesBrowser: "none",
+      format: "video",
+      quality: "best",
+      playlist: false,
+      subtitles: false,
+    },
+  );
+  const seen: string[][] = [];
+  const layer = ProcessRunnerLive((_executable, args, onLine) => {
+    seen.push(args);
+    onLine('{"title":"Preview","formats":[]}');
+    return { done: Promise.resolve({ code: 0, stderr: "" }), cancel: () => {} };
+  });
+  for (const [url, enabled] of [
+    ["https://m.youtube.com/shorts/example", true],
+    ["https://example.com/?next=https://www.youtube.com/", false],
+    ["https://notyoutube.com/watch", false],
+  ] as const) {
+    await Effect.runPromise(
+      inspectVideoEffect(url, defaults).pipe(Effect.provide(layer)),
+    );
+    for (const args of [seen.pop()!, downloadArgs(url, defaults, directory)]) {
+      expect(args.includes("--cookies-from-browser")).toBe(enabled);
+      expect(args.includes(`firefox:${profile}`)).toBe(enabled);
+    }
+  }
 });
 test("Zen detects title-case installations and gives actionable missing-profile guidance", () => {
   const directory = home();

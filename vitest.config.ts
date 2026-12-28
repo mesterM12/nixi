@@ -1,7 +1,15 @@
 import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+
+const projectRoot = fileURLToPath(new URL(".", import.meta.url));
+const srcDir = resolve(projectRoot, "src");
+const setupFile = resolve(projectRoot, "tests/setup.ts");
+const componentsSetupFile = resolve(projectRoot, "tests/components/setup.ts");
+
 export default defineConfig({
-  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+  root: projectRoot,
+  resolve: { alias: { "@": srcDir } },
   test: {
     coverage: {
       provider: "v8",
@@ -13,8 +21,10 @@ export default defineConfig({
         "src/engine.ts",
         "src/media.ts",
         "src/folders.ts",
+        "src/contained-files.ts",
         "src/browser-cookies.ts",
         "src/app.ts",
+        "src/http/*.ts",
         "src/lib/library.ts",
         "src/lib/format.ts",
         "src/lib/identity.ts",
@@ -32,7 +42,7 @@ export default defineConfig({
       {
         test: {
           name: "unit",
-          setupFiles: ["./tests/setup.ts"],
+          setupFiles: [setupFile],
           include: ["tests/unit/**/*.test.ts", "raycast/tests/**/*.test.ts"],
           environment: "node",
         },
@@ -40,7 +50,7 @@ export default defineConfig({
       {
         test: {
           name: "integration",
-          setupFiles: ["./tests/setup.ts"],
+          setupFiles: [setupFile],
           include: ["tests/integration/**/*.test.ts"],
           environment: "node",
           testTimeout: 60000,
@@ -48,12 +58,13 @@ export default defineConfig({
         },
       },
       {
-        extends: true,
         test: {
           name: "components",
+          root: projectRoot,
           include: ["tests/components/**/*.test.tsx"],
           environment: "jsdom",
-          setupFiles: ["./tests/setup.ts", "./tests/components/setup.ts"],
+          setupFiles: [setupFile, componentsSetupFile],
+          alias: { "@": srcDir },
         },
       },
     ],

@@ -75,6 +75,17 @@ export const formatCases: {
   },
 ];
 
+// Browser E2E exercises the user-facing format selection with representative
+// inputs. The complete matrix remains covered by tests/integration/formats.test.ts.
+export const browserFormatCases = formatCases.filter(({ name }) =>
+  [
+    "video / best",
+    "mp3",
+    "Unknown source height / 720",
+    "Original WebM + MP4 companion",
+  ].includes(name),
+);
+
 export function formatMedia(directory: string) {
   mkdirSync(directory, { recursive: true });
   const generate = (args: string[]) => {

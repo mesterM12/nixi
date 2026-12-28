@@ -128,7 +128,9 @@ Site support follows the installed yt-dlp version. Some links need a valid login
 
 **React + Next.js + shadcn/ui** for the panel. **Node + SQLite** for one local service. **yt-dlp + ffmpeg** for capture. **Effect 4** scopes preview execution and cleanup. All media stays in your chosen download folder; the service listens on the Mac’s loopback address.
 
+- [API reference](docs/API.md)
 - [Development, architecture and tests](docs/DEVELOPMENT.md)
+- [Testing handoff and Effect testing patterns](docs/TESTING-HANDOFF.md)
 - [Troubleshooting, browser access and local data](docs/TROUBLESHOOTING.md)
 - [Brand, themes and generated assets](DESIGN.md)
 - [Reproduce these screenshots](docs/assets/README.md)

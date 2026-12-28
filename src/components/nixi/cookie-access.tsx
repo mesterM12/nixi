@@ -47,11 +47,13 @@ export function CookieAccess({ browser }: { browser: Browser }) {
   return (
     <div className="cookie-access">
       <p>
-        {browser === "zen"
-          ? "Uses your most recently active Zen profile, including its containers."
-          : browser === "safari"
-            ? "Safari cookies may require Full Disk Access for nixi’s download tool."
-            : "Uses your existing browser sign-in. Your Mac may ask for Keychain access."}
+        {browser === "zen-youtube"
+          ? "Uses Zen for YouTube links only. Other links use no browser cookies."
+          : browser === "zen"
+            ? "Uses your most recently active Zen profile, including its containers."
+            : browser === "safari"
+              ? "Safari cookies may require Full Disk Access for nixi’s download tool."
+              : "Uses your existing browser sign-in. Your Mac may ask for Keychain access."}
       </p>
       <Button
         type="button"

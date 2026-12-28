@@ -21,6 +21,7 @@ export const browserChoices = [
   ["chromium", "Chromium"],
   ["firefox", "Firefox"],
   ["zen", "Zen"],
+  ["zen-youtube", "Zen (YouTube only)"],
   ["safari", "Safari"],
   ["edge", "Edge"],
   ["brave", "Brave"],

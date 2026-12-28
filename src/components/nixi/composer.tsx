@@ -239,7 +239,9 @@ export function Composer({
               {options.playlist ? "Entire playlists" : "Individual videos"} ·{" "}
               {options.cookiesBrowser === "none"
                 ? "no browser cookies"
-                : `${options.cookiesBrowser} cookies`}
+                : options.cookiesBrowser === "zen-youtube"
+                  ? "Zen for YouTube only"
+                  : `${options.cookiesBrowser} cookies`}
             </span>
           </summary>
           <div className="advanced-content">

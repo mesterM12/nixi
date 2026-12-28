@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
-import { formatCases } from "../fixtures/format-media";
+import { browserFormatCases } from "../fixtures/format-media";
 import { macosMediaChecker } from "../fixtures/macos-media";
 import type { Job } from "../../src/types";
 let directory: string;
@@ -12,7 +12,7 @@ test.beforeAll(() => {
   if (process.platform === "darwin") native = macosMediaChecker(directory);
 });
 test.afterAll(() => rmSync(directory, { recursive: true, force: true }));
-for (const entry of formatCases)
+for (const entry of browserFormatCases)
   test(`capture format: ${entry.name}`, async ({ page, request }) => {
     const headers = { Origin: "http://127.0.0.1:43274" };
     await request.post("/api/history/clear", { headers });

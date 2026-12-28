@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/tooltip";
 import { isActive, type Filter, type JobSummary } from "@/lib/library";
 import { bytes } from "@/lib/format";
+import { canRetryWithZen } from "@/lib/youtube";
 import type { Theme } from "@/lib/theme";
 export const stateNames = {
   queued: "Queued",
@@ -138,6 +139,16 @@ const DownloadRow = memo(function DownloadRow({
               )}
             </p>
             {job.error && <p className="job-error">{job.error}</p>}
+            {canRetryWithZen(job) && (
+              <Button
+                size="xs"
+                variant="link"
+                className="mt-1 px-0"
+                onClick={() => onAction(job.id, "retry-zen")}
+              >
+                Retry with Zen
+              </Button>
+            )}
             {running && (
               <Progress
                 value={job.progress}
