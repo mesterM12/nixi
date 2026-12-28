@@ -16,11 +16,18 @@ settings are next saved.
 
 ## Lifecycle and migration recovery
 
-`Store.close()` is idempotent. `JobStore.layerSqlite` owns a store through the
-Effect scope that built it and closes it on normal completion, failure, or
-interruption. `JobStore.fromStore` deliberately does not close its input.
+In production, `createApp` constructs `Queue` directly and closes its store
+on shutdown or startup failure. `Store.close()` is idempotent.
+
+Tests also exercise the scoped Effect adapters (`makeQueue`, `DownloadQueue`
+and `JobStore`) separately. `JobStore.layerSqlite` owns its store and closes it
+when the scope ends; `JobStore.fromStore` leaves ownership with the caller.
 
 Capture-folder migration writes a private intent marker before renaming and
 removes it only after the database row is saved. If the process crashes after
-the rename, the marker is replayed idempotently on restart. Constructor failures
-close the partially opened SQLite connection before the error is returned.
+the rename, the marker is replayed idempotently on restart. Replay validates
+the marker and its embedded job before renaming or saving. Missing media
+doesn't block migration: the original file indices are preserved and requests
+for deleted files return 404. Symlinks in a capture are still rejected.
+Constructor failures close the partially opened SQLite connection before the
+error is returned.

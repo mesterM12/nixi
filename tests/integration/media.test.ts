@@ -9,8 +9,12 @@ import {
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { normalizeMp4 } from "../../src/media";
+import { Effect, Exit } from "effect";
+import { MediaLive, normalizeMp4Effect } from "../../src/media";
 import { toolPaths, subprocessEnv } from "../../src/config";
+
+const normalize = (path: string, onLine = () => {}) =>
+  normalizeMp4Effect(path, onLine).pipe(Effect.provide(MediaLive));
 
 const ffmpeg = (args: string[]) => {
   const result = spawnSync(toolPaths.ffmpeg!, ["-v", "error", ...args], {
@@ -46,7 +50,7 @@ test("compatible files are untouched; audio-only conversion preserves encoded H.
       native,
     ]);
     const before = readFileSync(native);
-    await normalizeMp4(native, () => {}).done;
+    await Effect.runPromise(normalize(native));
     expect(readFileSync(native)).toEqual(before);
     const opus = join(dir, "opus.mp4");
     ffmpeg([
@@ -66,7 +70,7 @@ test("compatible files are untouched; audio-only conversion preserves encoded H.
     const packets = (path: string) =>
       ffmpeg(["-i", path, "-map", "0:v:0", "-c", "copy", "-f", "hash", "-"]);
     const video = packets(opus);
-    await normalizeMp4(opus, () => {}).done;
+    await Effect.runPromise(normalize(opus));
     expect(packets(opus)).toBe(video);
     expect(
       probe(opus).find((s: { codec_type: string }) => s.codec_type === "audio"),
@@ -81,7 +85,7 @@ test("conversion failure and cancellation leave the source intact and remove tem
   try {
     const path = join(dir, "source.mp4");
     writeFileSync(path, "invalid media");
-    await expect(normalizeMp4(path, () => {}).done).rejects.toThrow(
+    await expect(Effect.runPromise(normalize(path))).rejects.toThrow(
       "MP4 compatibility failed",
     );
     expect(readFileSync(path, "utf8")).toBe("invalid media");
@@ -99,11 +103,15 @@ test("conversion failure and cancellation leave the source intact and remove tem
     ]);
     const before = readFileSync(path);
     for (const during of [false, true]) {
-      const process = normalizeMp4(path, () => {
-        if (during) setTimeout(() => process.cancel(), 10);
-      });
-      if (!during) process.cancel();
-      await expect(process.done).rejects.toThrow("cancelled");
+      const controller = new AbortController();
+      const conversion = Effect.runPromiseExit(
+        normalize(path, () => {
+          if (during) setTimeout(() => controller.abort(), 10);
+        }),
+        { signal: controller.signal },
+      );
+      if (!during) controller.abort();
+      expect(Exit.hasInterrupts(await conversion)).toBe(true);
       expect(readFileSync(path)).toEqual(before);
       expect(readdirSync(dir)).toEqual(["source.mp4"]);
     }

@@ -134,10 +134,13 @@ export const PersistedOptions = Schema.Struct({
   cookiesBrowser: Browser,
   subtitles: Schema.Boolean,
 });
+export const Concurrency = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 4 }),
+);
 export const PersistedSettings = Schema.Struct({
   ...PersistedOptions.fields,
   downloadDir: AbsolutePath,
-  concurrency: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4 })),
+  concurrency: Concurrency,
 });
 export const DownloadFile = Schema.Struct({
   path: AbsolutePath,
@@ -212,10 +215,6 @@ export const DownloadDir = Schema.String.check(
       encode: (value: string) => value,
     }),
   ),
-);
-
-export const Concurrency = Schema.Int.check(
-  Schema.isBetween({ minimum: 1, maximum: 4 }),
 );
 
 // Declaration order is the validation order: with the default

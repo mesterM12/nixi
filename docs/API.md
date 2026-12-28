@@ -194,6 +194,11 @@ Accepts any subset of the settings fields; missing fields keep their current
 values. Validates and saves the merged settings, then returns them. Changing
 `concurrency` affects future queue scheduling.
 
+Browser access is off (`none`) on a fresh installation. Save
+`{ "cookiesBrowser": "zen-youtube" }` here to make Zen the YouTube-only
+default for both audio and video in the dashboard and Raycast. An explicit
+`none` in a capture request overrides the saved preference for that request.
+
 ### `POST /api/open-folder`
 
 Creates and opens the configured download directory. Returns `{ "ok": true }`.
@@ -214,12 +219,13 @@ Removes stopped history records while preserving active and queued jobs. Returns
 | `403`  | Non-loopback or foreign-origin request                                                                     |
 | `404`  | Unknown job (any method), file, route, or moved capture                                                    |
 | `429`  | Preview/cookie concurrency limit                                                                           |
+| `500`  | Unexpected exception or unrecognized failure; internal details are withheld                                |
 | `503`  | Required media tools are unavailable, nixi is still starting, or nixi is shutting down                     |
 
 The mapping lives in `src/http/errors.ts` (`statusOf`): typed `Forbidden`,
 `NotFound`, `TooManyRequests` and `ServiceUnavailable` errors map to their
-statuses; every other failure, including unexpected exceptions, is `400` with
-its message.
+statuses. Other recognized application errors return `400` with their message.
+Unexpected failures return `500` with `{ "error": "Something went wrong." }`.
 
 On shutdown nixi first stops accepting new connections. Open connections are
 kept while the app shuts down: event streams end, running previews and cookie

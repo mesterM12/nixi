@@ -1,8 +1,11 @@
-# Effect Review Handoff
+# Effect Review Handoff (historical)
+
+This review predates the follow-up fixes. It records the original findings
+and priorities, not a list of current defects.
 
 ## Scope
 
-A full Effect usage review was completed for `/Users/mrm/Development/nixi` after reading:
+A full Effect usage review was completed for this repository after reading:
 
 - `node_modules/effect/agents.md`
 - Effect-related source under `src/`

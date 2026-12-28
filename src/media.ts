@@ -1,18 +1,16 @@
 import { rename, rm } from "node:fs/promises";
 import { dirname, join, extname, basename } from "node:path";
 import {
-  Cause,
   Context,
   Duration,
   Effect,
-  Exit,
   Layer,
   Schedule,
   Schema,
 } from "effect";
 import type { Quality } from "./types";
 import { toolPaths } from "./config";
-import { runTool, type RunningProcess } from "./engine";
+import { runTool } from "./engine";
 import {
   ProcessRunner,
   ProcessRunnerLive,
@@ -67,7 +65,6 @@ export type NormalizeOptions = {
 const NO_VIDEO = "The downloaded file has no video stream.";
 const TOOLS_MISSING =
   "MP4 compatibility requires ffmpeg and ffprobe. Run pnpm run setup, then restart nixi.";
-const CANCELLED = "MP4 conversion cancelled.";
 const PROBE_TIMEOUT = 30_000;
 
 // ---------------------------------------------------------------------------
@@ -108,12 +105,6 @@ export class MediaFileError extends Schema.TaggedError<MediaFileError>()(
     path: Schema.String,
     message: Schema.String,
   },
-) {}
-
-/** Surfaced by the Promise boundary when a conversion is interrupted. */
-export class MediaCancelledError extends Schema.TaggedError<MediaCancelledError>()(
-  "MediaCancelledError",
-  { message: Schema.String },
 ) {}
 
 export type MediaError =
@@ -475,56 +466,3 @@ export const prepareOriginalEffect = (
     skipCompatibleMp4: true,
     quality,
   });
-
-// ---------------------------------------------------------------------------
-// Promise boundary used by Queue
-// ---------------------------------------------------------------------------
-
-export type RunningConversion = RunningProcess & {
-  done: Promise<ConversionResult>;
-};
-
-/**
- * Runs a conversion program as a cancellable handle. `cancel()` interrupts the
- * fiber, which stops the media tool and removes temporary files before `done`
- * rejects with `MediaCancelledError`. Typed failures reject as themselves.
- */
-export function runConversion(
-  program: Effect.Effect<ConversionResult, MediaError, MediaServices>,
-  layer: Layer.Layer<MediaServices> = MediaLive,
-): RunningConversion {
-  const controller = new AbortController();
-  const done = Effect.runPromiseExit(program.pipe(Effect.provide(layer)), {
-    signal: controller.signal,
-  }).then((exit) => {
-    if (Exit.isSuccess(exit)) return exit.value;
-    if (Cause.hasInterruptsOnly(exit.cause))
-      throw new MediaCancelledError({ message: CANCELLED });
-    throw Cause.squash(exit.cause);
-  });
-  return { done, cancel: () => controller.abort() };
-}
-
-function assertToolsConfigured() {
-  if (!toolPaths.ffmpeg || !toolPaths.ffprobe)
-    throw new MediaToolsMissingError({ message: TOOLS_MISSING });
-}
-
-// The queue owns this handle throughout probing and conversion, including shutdown.
-export function normalizeMp4(
-  path: string,
-  onLine: (line: string) => void,
-  options: NormalizeOptions = {},
-): RunningConversion {
-  assertToolsConfigured();
-  return runConversion(normalizeMp4Effect(path, onLine, options));
-}
-
-export function prepareOriginal(
-  path: string,
-  onLine: (line: string) => void,
-  quality: Quality = "best",
-): RunningConversion {
-  assertToolsConfigured();
-  return runConversion(prepareOriginalEffect(path, onLine, quality));
-}

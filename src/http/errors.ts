@@ -87,36 +87,21 @@ const statusByTag: Readonly<Record<string, number>> = {
   MediaConversionError: 400,
   MediaVerificationError: 400,
   MediaFileError: 400,
-  MediaCancelledError: 400,
 };
 
 export const statusOf = (error: unknown): number =>
   Predicate.hasProperty(error, "_tag") &&
-  Predicate.isString(error._tag)
-    ? error._tag in statusByTag
-      ? statusByTag[error._tag]
-      : error._tag === "BadRequest" ||
-          error._tag === "FinderError" ||
-          error._tag === "LookupCancelled"
-        ? 400
-        : 500
+  Predicate.isString(error._tag) &&
+  Object.hasOwn(statusByTag, error._tag)
+    ? statusByTag[error._tag]
     : 500;
 
-/** Convert only API errors into client-visible messages. Defects and arbitrary
- * thrown Errors may contain paths, command lines, or other internal details. */
+/** Defects may contain paths, command lines, or other internal details. */
 export const errorResponse = (error: unknown): Response => {
-  const tag =
-    Predicate.hasProperty(error, "_tag") && Predicate.isString(error._tag)
-      ? error._tag
-      : undefined;
-  const publicError = tag !== undefined &&
-    (tag in statusByTag ||
-      tag === "BadRequest" ||
-      tag === "FinderError" ||
-      tag === "LookupCancelled");
+  const status = statusOf(error);
   return json(
-    { error: publicError ? messageOf(error) : "Something went wrong." },
-    statusOf(error),
+    { error: status === 500 ? "Something went wrong." : messageOf(error) },
+    status,
   );
 };
 

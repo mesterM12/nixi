@@ -9,7 +9,6 @@ import { optionsForUrl } from "./lib/youtube";
 import type { Browser, CookieAccess, Options, VideoInfo } from "./types";
 import {
   ProcessRunner,
-  ProcessRunnerLive,
   ToolExecutionError,
   ToolSpawnError,
   isRetryableToolError,
@@ -18,6 +17,9 @@ import {
 } from "./effect/services";
 
 export type { RunningProcess } from "./effect/services";
+
+export const YT_DLP_MISSING =
+  "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.";
 
 export const META = "NIXI_META:";
 
@@ -153,10 +155,7 @@ export function runYtDlp(
   onLine: (line: string) => void,
   timeout?: number,
 ): RunningProcess {
-  if (!toolPaths.ytDlp)
-    throw new Error(
-      "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.",
-    );
+  if (!toolPaths.ytDlp) throw new Error(YT_DLP_MISSING);
   return runTool(toolPaths.ytDlp, args, onLine, timeout);
 }
 
@@ -310,13 +309,7 @@ const PreviewEntry = Schema.Struct({
   formats: Schema.optional(Schema.NullOr(Schema.Array(PreviewFormat))),
 });
 export const PreviewMetadata = Schema.Struct({
-  title: Schema.optional(Schema.NullOr(Schema.String)),
-  uploader: Schema.optional(Schema.NullOr(Schema.String)),
-  extractor_key: Schema.optional(Schema.NullOr(Schema.String)),
-  extractor: Schema.optional(Schema.NullOr(Schema.String)),
-  thumbnail: Schema.optional(Schema.NullOr(Schema.String)),
-  duration: Schema.optional(Schema.NullOr(Schema.Number)),
-  formats: Schema.optional(Schema.NullOr(Schema.Array(PreviewFormat))),
+  ...PreviewEntry.fields,
   entries: Schema.optional(
     Schema.NullOr(Schema.Array(Schema.NullOr(PreviewEntry))),
   ),
@@ -376,8 +369,7 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(function* (
   if (!toolPaths.ytDlp)
     return yield* new ToolSpawnError({
       executable: "yt-dlp",
-      message:
-        "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.",
+      message: YT_DLP_MISSING,
       retryable: false,
     });
   const ytDlp = toolPaths.ytDlp;
@@ -472,19 +464,6 @@ export const inspectVideoEffect = (url: string, options: Options) =>
     }),
   );
 
-/** Promise boundary used by Hono and the legacy callers. The Effect program
- * remains separately exported for composition and layer-based tests. */
-export async function inspectVideo(
-  url: string,
-  options: Options,
-  signal?: AbortSignal,
-): Promise<VideoInfo> {
-  const program = inspectVideoEffect(url, options).pipe(
-    Effect.provide(ProcessRunnerLive(runTool)),
-  );
-  return Effect.runPromise(program, { signal });
-}
-
 // Simulated metadata forces yt-dlp's real cookie reader without a network
 // request or exporting cookie contents. Only this non-secret metadata hits disk.
 export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
@@ -503,8 +482,7 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
     if (!ytDlp)
       return yield* new ToolSpawnError({
         executable: "yt-dlp",
-        message:
-          "yt-dlp is missing. Run pnpm run setup in the nixi folder, then restart nixi.",
+        message: YT_DLP_MISSING,
         retryable: false,
       });
     return yield* Effect.acquireUseRelease(
@@ -602,33 +580,3 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
     );
   },
 );
-
-export async function checkCookieAccess(
-  browser: Browser,
-  signal?: AbortSignal,
-): Promise<CookieAccess> {
-  const program = checkCookieAccessEffect(browser).pipe(
-    Effect.provide(ProcessRunnerLive(runTool)),
-    Effect.catch((error) =>
-      Effect.succeed({
-        browser,
-        ok: false,
-        count: 0,
-        message:
-          error instanceof Error
-            ? error.message
-            : "Could not check browser cookies.",
-      }),
-    ),
-  );
-  return Effect.runPromise(program, { signal }).catch((error) => {
-    if (signal?.aborted)
-      return {
-        browser,
-        ok: false,
-        count: 0,
-        message: "Cookie access check was cancelled.",
-      };
-    throw error;
-  });
-}

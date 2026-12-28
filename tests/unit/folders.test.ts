@@ -37,6 +37,41 @@ test("capture folders use the local calendar date and a collision-safe daily ind
 import { Store } from "../../src/store";
 import { Queue } from "../../src/queue";
 
+test("migration rejects an invalid marker job before renaming or saving", () => {
+  const root = mkdtempSync(join(tmpdir(), "nixi-migrate-invalid-"));
+  const store = new Store(":memory:");
+  try {
+    const q = new Queue(store);
+    q.updateSettings({ ...q.settings, downloadDir: root });
+    const [job] = q.add(["https://example.com/replay"], q.settings).jobs;
+    const to = job.directory;
+    const from = join(root, job.id);
+    mkdirSync(from);
+    job.directory = from;
+    store.save(job);
+    const before = store.jobs();
+    const marker = join(root, `.nixi-migration-${job.id}.json`);
+    writeFileSync(
+      marker,
+      JSON.stringify({
+        from,
+        to,
+        job: { ...job, directory: to, status: "invalid" },
+      }),
+    );
+    expect(() =>
+      migrateCaptureFolders([job], (updated) => store.save(updated)),
+    ).toThrow(/invalid.*marker/i);
+    expect(existsSync(marker)).toBe(true);
+    expect(existsSync(from)).toBe(true);
+    expect(job.status).toBe("queued");
+    expect(store.jobs()).toEqual(before);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("migration replays a durable pre-rename marker without losing media", () => {
   const root = mkdtempSync(join(tmpdir(), "nixi-migrate-replay-"));
   const store = new Store(":memory:");

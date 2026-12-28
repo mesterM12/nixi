@@ -185,6 +185,19 @@ describe("JobStore service", () => {
     }
   });
 
+  test("browser access is opt-in and respects a saved opt-out", () => {
+    const store = new Store(":memory:");
+    try {
+      expect(store.settings().cookiesBrowser).toBe("none");
+      store.saveSettings({ ...store.settings(), cookiesBrowser: "zen-youtube" });
+      expect(store.settings().cookiesBrowser).toBe("zen-youtube");
+      store.saveSettings({ ...store.settings(), cookiesBrowser: "none" });
+      expect(store.settings().cookiesBrowser).toBe("none");
+    } finally {
+      store.close();
+    }
+  });
+
   test("unreadable saved settings fall back to the defaults", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const store = new Store(":memory:");
