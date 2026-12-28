@@ -50,6 +50,7 @@ test("statusOf is the single error-to-status table", () => {
     expect(statusOf(error)).toBe(400);
   expect(statusOf(new Error("x"))).toBe(500);
   expect(statusOf("not an error")).toBe(500);
+  expect(statusOf({ _tag: "constructor" })).toBe(500);
 });
 
 test("error responses expose only the user-facing message", async () => {
