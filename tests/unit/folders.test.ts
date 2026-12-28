@@ -1,4 +1,4 @@
-import { test, expect } from "vitest";
+import { test, expect, vi } from "vitest";
 import {
   mkdtempSync,
   mkdirSync,
@@ -6,6 +6,7 @@ import {
   writeFileSync,
   readFileSync,
   existsSync,
+  chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -37,7 +38,8 @@ test("capture folders use the local calendar date and a collision-safe daily ind
 import { Store } from "../../src/store";
 import { Queue } from "../../src/queue";
 
-test("migration rejects an invalid marker job before renaming or saving", () => {
+test("migration skips an invalid marker job before renaming or saving", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const root = mkdtempSync(join(tmpdir(), "nixi-migrate-invalid-"));
   const store = new Store(":memory:");
   try {
@@ -59,14 +61,81 @@ test("migration rejects an invalid marker job before renaming or saving", () => 
         job: { ...job, directory: to, status: "invalid" },
       }),
     );
-    expect(() =>
+    expect(
       migrateCaptureFolders([job], (updated) => store.save(updated)),
-    ).toThrow(/invalid.*marker/i);
+    ).toEqual([]);
+    expect(warn.mock.calls).toEqual([
+      [expect.stringMatching(/invalid.*marker/i)],
+    ]);
     expect(existsSync(marker)).toBe(true);
     expect(existsSync(from)).toBe(true);
     expect(job.status).toBe("queued");
     expect(store.jobs()).toEqual(before);
   } finally {
+    warn.mockRestore();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a deleted capture's marker cannot claim another capture's folder", () => {
+  const root = mkdtempSync(join(tmpdir(), "nixi-migrate-deleted-"));
+  const store = new Store(":memory:");
+  try {
+    const q = new Queue(store);
+    q.updateSettings({ ...q.settings, downloadDir: root });
+    const [job] = q.add(["https://example.com/deleted"], q.settings).jobs;
+    const to = job.directory;
+    rmSync(to, { recursive: true });
+    job.directory = join(root, job.id);
+    store.save(job);
+    const marker = join(root, `.nixi-migration-${job.id}.json`);
+    writeFileSync(
+      marker,
+      JSON.stringify({
+        from: job.directory,
+        to,
+        job: { ...job, directory: to },
+      }),
+    );
+    const migrate = () =>
+      migrateCaptureFolders([job], (updated) => store.save(updated));
+    expect(migrate()).toEqual([]);
+    expect(existsSync(marker)).toBe(false);
+    // The freed name now belongs to a different capture.
+    mkdirSync(to);
+    expect(migrate()).toEqual([]);
+    expect(store.jobs()[0].directory).toBe(join(root, job.id));
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a read-only download folder is left alone and migrates once writable", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const root = mkdtempSync(join(tmpdir(), "nixi-migrate-readonly-"));
+  const store = new Store(":memory:");
+  try {
+    const q = new Queue(store);
+    q.updateSettings({ ...q.settings, downloadDir: root });
+    const [job] = q.add(["https://example.com/readonly"], q.settings).jobs;
+    rmSync(job.directory, { recursive: true });
+    job.directory = join(root, job.id);
+    mkdirSync(job.directory);
+    store.save(job);
+    const migrate = () =>
+      migrateCaptureFolders([job], (updated) => store.save(updated));
+    chmodSync(root, 0o500);
+    expect(migrate()).toEqual([]);
+    expect(job.directory).toBe(join(root, job.id));
+    expect(warn).toHaveBeenCalledTimes(1);
+    chmodSync(root, 0o700);
+    expect(migrate()).toHaveLength(1);
+    expect(store.jobs()[0].directory).toBe(job.directory);
+  } finally {
+    chmodSync(root, 0o700);
+    warn.mockRestore();
     store.close();
     rmSync(root, { recursive: true, force: true });
   }

@@ -108,8 +108,8 @@ export function createApp(
     queue = new Queue(store);
     const owned = queue;
     // Legacy folder migration is deliberately synchronous and happens before
-    // the server starts queue processing. A failure aborts app construction, so
-    // no download can begin with partially migrated history.
+    // the server starts queue processing. A capture that can't be moved keeps
+    // its old folder; only history that can't be saved aborts construction.
     migrateCaptureFolders(owned.jobs, (job) => owned.store.save(job));
     const dependencies = {
       ytDlp: dependency(toolPaths.ytDlp, "--version"),
@@ -230,11 +230,14 @@ export function createApp(
         ]),
       ),
     );
+    // Stop downloads before joining requests: the caller bounds this whole
+    // shutdown, and one stalled request must not leave yt-dlp running. A
+    // stopped queue still answers requests and saves through the open store.
+    await step(() => queueOwned.shutdown());
     // Request cancellation (including the lookup limiter's cancellation)
     // settles each fiber, but it does not release its dependencies by itself.
-    // Join all fibers before closing anything they may still be using.
+    // Join all fibers before closing the store and layers they may be using.
     await step(waitForRequests);
-    await step(() => queueOwned.shutdown());
     await step(() => store.close());
     await step(() => runtimeOwned.dispose());
     if (failures.length) throw failures[0];
