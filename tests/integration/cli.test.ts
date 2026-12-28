@@ -263,6 +263,28 @@ describe.concurrent("nixi CLI", () => {
     });
   });
 
+  test.each([
+    ["job", "Sign in to confirm you're not a bot", "access"],
+    ["wait", "Video unavailable", "unavailable"],
+  ])("%s gives a safe hint for %s", async (command, message, errorCategory) => {
+    const { json } = await cli(
+      [command, job.id],
+      () =>
+        Response.json({
+          ...job,
+          status: "failed",
+          error: `${message}: ${job.url} ${job.logs}`,
+        }),
+      command === "wait" ? 1 : 0,
+    );
+    expect(json()).toEqual({
+      ...publicJob,
+      status: "failed",
+      paths: [],
+      errorCategory,
+    });
+  });
+
   test.each(["failed", "cancelled"])(
     "wait reports %s as JSON with exit 1",
     async (status) => {
@@ -272,7 +294,12 @@ describe.concurrent("nixi CLI", () => {
         1,
       );
       expect(requests).toEqual([{ route: `GET /api/jobs/${job.id}` }]);
-      expect(json()).toEqual({ ...publicJob, status, paths: [] });
+      expect(json()).toEqual({
+        ...publicJob,
+        status,
+        paths: [],
+        ...(status === "failed" && { errorCategory: "unknown" }),
+      });
     },
   );
 

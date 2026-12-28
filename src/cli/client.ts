@@ -5,6 +5,7 @@ import {
   PersistedJob,
   PersistedSettings,
 } from "../effect/validation";
+import { environmentValue } from "../lib/identity";
 import type { LibraryQuery } from "../lib/library";
 import type { Options, Settings } from "../types";
 
@@ -39,7 +40,7 @@ const request = Effect.fnUntraced(function* <A>(
   method: "GET" | "POST" | "PUT" = "GET",
   body?: object,
 ): Effect.fn.Return<A, CliError> {
-  const value = process.env.NIXI_PORT || "43174";
+  const value = environmentValue("PORT") || "43174";
   const port = Number(value);
   if (!/^\d+$/.test(value) || port < 1 || port > 65535)
     return yield* new CliError({
@@ -100,6 +101,7 @@ const Summary = Schema.Struct({
 });
 const Detail = Schema.Struct({
   ...Summary.fields,
+  error: Schema.optional(PersistedJob.fields.error),
   files: Schema.Array(Schema.Struct({ path: DownloadFile.fields.path })),
 });
 const System = Schema.Struct({
@@ -146,17 +148,39 @@ export const capture = (urls: readonly string[], options: Partial<Options>) =>
     { urls, ...options },
   );
 
+// Tool errors can contain private links and logs. Emit only fixed hints.
+function errorCategory(error?: string | null) {
+  const message = error?.replace(/https?:\/\/\S+/gi, "") ?? "";
+  if (
+    /\b(sign[ -]?in|log[ -]?in|private video|cookie store|cookies)\b/i.test(
+      message,
+    )
+  )
+    return "access";
+  if (
+    /\b(video (?:is )?(?:unavailable|not found)|has been removed|HTTP Error 404)\b/i.test(
+      message,
+    )
+  )
+    return "unavailable";
+  return "unknown";
+}
+
 export const job = Effect.fnUntraced(function* (
   id: string,
   action?: "retry" | "cancel",
 ) {
-  const { files, ...summary } = yield* request(
+  const { files, error, ...summary } = yield* request(
     `/jobs/${id}${action ? `/${action}` : ""}`,
     Detail,
     action ? "POST" : "GET",
   );
   if (summary.id !== id) return yield* invalidReply();
-  return { ...summary, paths: files.map(({ path }) => path) };
+  return {
+    ...summary,
+    paths: files.map(({ path }) => path),
+    ...(summary.status === "failed" && { errorCategory: errorCategory(error) }),
+  };
 });
 
 export const defaults = () =>

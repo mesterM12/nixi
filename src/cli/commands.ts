@@ -1,7 +1,7 @@
 import { Console, Effect, Schedule, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { Concurrency, DownloadDir } from "../effect/validation";
-import { isActive } from "../lib/library";
+import { filters, isActive } from "../lib/library";
 import { parseUrls, videoUrl } from "../lib/links";
 import { browsers, formats, qualities } from "../types";
 import * as client from "./client";
@@ -47,12 +47,7 @@ const status = Command.make("status", {}, () => output(client.status())).pipe(
 const list = Command.make(
   "list",
   {
-    filter: Flag.Literals("filter", [
-      "all",
-      "active",
-      "completed",
-      "failed",
-    ]).pipe(
+    filter: Flag.Literals("filter", filters).pipe(
       Flag.withDescription("Failed includes cancelled jobs"),
       Flag.withDefault("all"),
     ),

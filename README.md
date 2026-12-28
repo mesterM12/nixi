@@ -81,7 +81,7 @@ pnpm --silent run cli status
 node bin/nixi.mjs --help
 ```
 
-The CLI connects only to `127.0.0.1`, on port `43174` by default. Set `NIXI_PORT` to match a different local service port, such as `43175` for development.
+The CLI connects only to `127.0.0.1`, on port `43174` by default. Set `NIXI_PORT` to match a different local service port, such as `43175` for development. If unset, the CLI also honors `GRABBY_PORT`.
 
 To use `nixi` from any folder, link the executable. The last two lines also install the optional [Nixi skill](skills/nixi/SKILL.md) for agents that read `~/.agents/skills`.
 
@@ -110,7 +110,7 @@ nixi wait ID --timeout 300
 
 Use `nixi list --filter active` to see the queue and `nixi defaults` to see shared preferences. Capture flags apply only to that request. To change future captures, use `nixi defaults set`. See `nixi <command> --help` for options.
 
-Except for help and version output, results go to stdout as one compact JSON object. Diagnostics go to stderr. Exit codes are `0` for success, `1` for runtime errors or an unsuccessful wait, and `2` for invalid usage. If a job fails or is cancelled, `wait` still prints the job JSON before exiting `1`.
+Except for help and version output, results go to stdout as one compact JSON object. Diagnostics go to stderr. Exit codes are `0` for success, `1` for runtime errors or an unsuccessful wait, and `2` for invalid usage. If a job fails or is cancelled, `wait` still prints the job JSON before exiting `1`. For failed jobs, `job` and `wait` include a best-effort `errorCategory` (`access`, `unavailable`, or `unknown`) instead of raw errors that may contain private links.
 
 ## Pick your deck
 
