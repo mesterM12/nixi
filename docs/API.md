@@ -56,11 +56,17 @@ changed.
 
 ### `GET /api/library`
 
-Search and paginate the saved collection. Query parameters are parsed by the
-server; supported parameters include the library search, status, format,
-page, and page-size filters used by the web panel. The response includes the
-filtered jobs, pagination metadata, current `settings`, `system`, and a
-`revision`. It also supports `ETag`/`If-None-Match`.
+Search and paginate the saved collection. All query parameters are optional:
+
+- `filter`: `all` (default), `active`, `completed`, or `failed` (includes
+  cancelled jobs).
+- `search`: text to match in the title, site or URL.
+- `limit`: page size from 1 to 100 (default 50).
+- `offset`: number of matching jobs to skip (default 0).
+
+The response includes the page of `jobs`, the `total` number of matches,
+`counts` per filter, current `settings`, `system`, and a `revision`. It also
+supports `ETag`/`If-None-Match`.
 
 ### `GET /api/events`
 
