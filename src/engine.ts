@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { toolPaths, subprocessEnv } from "./config";
 import { cookieBrowserSpec, cookieError } from "./browser-cookies";
+import { optionsForUrl } from "./lib/youtube";
 import type { Browser, CookieAccess, Options, VideoInfo } from "./types";
 import {
   ProcessRunner,
@@ -85,7 +86,7 @@ export function downloadArgs(
   directory: string,
 ): string[] {
   const args = [
-    ...commonArgs(options, downloadRetryArgs),
+    ...commonArgs(optionsForUrl(url, options), downloadRetryArgs),
     options.playlist ? "--yes-playlist" : "--no-playlist",
     "--newline",
     "--progress",
@@ -387,7 +388,7 @@ const inspectVideoProgram = Effect.fn("inspectVideo")(function* (
       runner.run(
         ytDlp,
         [
-          ...commonArgs(options),
+          ...commonArgs(optionsForUrl(url, options)),
           "--no-playlist",
           "--skip-download",
           "--playlist-end",
@@ -536,7 +537,7 @@ export const checkCookieAccessEffect = Effect.fn("checkCookieAccess")(
           const args = yield* Effect.try({
             try: () => [
               ...commonArgs({
-                cookiesBrowser: browser,
+                cookiesBrowser: browser === "zen-youtube" ? "zen" : browser,
                 format: "video",
                 quality: "best",
                 playlist: false,

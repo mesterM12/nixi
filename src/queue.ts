@@ -25,6 +25,7 @@ import { JobExecutor, type JobExecutorService } from "./effect/job-executor";
 import { JobStore, storePort } from "./effect/job-store";
 import { DownloadFile, isHttpUrl } from "./effect/validation";
 import { optionsKey } from "./lib/library";
+import { canRetryWithZen, optionsForUrl } from "./lib/youtube";
 import type { Job, Options, Settings } from "./types";
 
 export { JobExecutor, type JobExecutorService } from "./effect/job-executor";
@@ -282,13 +283,14 @@ export class Queue {
     this.store.save(job);
     this.changed();
   }
-  add(urls: string[], options: Options) {
+  add(urls: string[], defaults: Options) {
     if (this.queued + this.active + urls.length > 1000)
       throw new Error("The queue is full. Let some downloads finish first.");
     mkdirSync(this.settings.downloadDir, { recursive: true });
     const added: Job[] = [];
     let skipped = 0;
     for (const url of urls) {
+      const options = optionsForUrl(url, defaults);
       const key = optionsKey(url, options);
       if (this.activeKeys.has(key)) {
         skipped++;
@@ -307,10 +309,7 @@ export class Queue {
         thumbnail: null,
         status: "queued",
         options: { ...options },
-        directory: createCaptureDirectory(
-          this.settings.downloadDir,
-          timestamp,
-        ),
+        directory: createCaptureDirectory(this.settings.downloadDir, timestamp),
         progress: 0,
         speed: null,
         eta: null,
@@ -372,15 +371,24 @@ export class Queue {
     this.pump();
     return job;
   }
-  retry(id: string) {
+  retry(id: string, browser?: "zen") {
     const job = this.get(id);
     if (!["failed", "cancelled"].includes(job.status) || this.running.has(id))
       throw new Error("Wait for this download to stop before retrying.");
-    if (this.activeKeys.has(optionsKey(job.url, job.options)))
+    if (browser && !canRetryWithZen(job))
+      throw new Error(
+        "Retry with Zen requires a failed signed-out YouTube download.",
+      );
+    const options: Options = browser
+      ? { ...job.options, cookiesBrowser: browser }
+      : job.options;
+    const key = optionsKey(job.url, options);
+    if (this.activeKeys.has(key))
       throw new Error(
         "This video is already queued or already downloading with these options.",
       );
-    const previousStatus = job.status;
+    const previous = { ...job };
+    job.options = options;
     job.status = "queued";
     job.error = null;
     job.progress = 0;
@@ -388,13 +396,13 @@ export class Queue {
     job.queuedAt = ++this.enqueueOrder;
     this.pending = this.pending.filter((pending) => pending !== id);
     this.pending.push(id);
-    this.activeKeys.set(optionsKey(job.url, job.options), id);
+    this.activeKeys.set(key, id);
     try {
       this.save(job);
     } catch (error) {
-      job.status = previousStatus;
+      Object.assign(job, previous);
       this.pending = this.pending.filter((pending) => pending !== id);
-      this.activeKeys.delete(optionsKey(job.url, job.options));
+      this.activeKeys.delete(key);
       throw error;
     }
     this.pump();

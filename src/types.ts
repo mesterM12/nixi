@@ -21,6 +21,7 @@ export const browsers = [
   "chromium",
   "firefox",
   "zen",
+  "zen-youtube",
   "safari",
   "edge",
   "brave",

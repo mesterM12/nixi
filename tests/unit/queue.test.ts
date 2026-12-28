@@ -190,6 +190,72 @@ test("a cancelled process cannot remove a replacement's deduplication key", asyn
   await settle();
   expect(q.add([first.url], opts).skipped).toBe(1);
 });
+test.each(["video", "wav"] as const)(
+  "Zen YouTube defaults are per-link for %s",
+  (format) => {
+    const q = setup();
+    const youtube = "https://www.youtube.com/watch?v=example";
+    const other = "https://youtube.com.example.org/watch?v=example";
+    const options = { ...opts, format, cookiesBrowser: "zen-youtube" as const };
+    const { jobs } = q.add(
+      [other, youtube, "https://youtu.be/example"],
+      options,
+    );
+    expect(jobs.map((job) => job.options.cookiesBrowser)).toEqual([
+      "none",
+      "zen",
+      "zen",
+    ]);
+    expect(q.add([other], { ...opts, format }).skipped).toBe(1);
+    expect(
+      q.add([youtube], { ...opts, format, cookiesBrowser: "zen" }).skipped,
+    ).toBe(1);
+    expect(
+      q.add([youtube], { ...opts, format }).jobs[0].options.cookiesBrowser,
+    ).toBe("none");
+  },
+);
+test("a failed signed-out YouTube capture can retry with Zen in its original folder", async () => {
+  const q = setup();
+  q.start();
+  const [job] = q.add(["https://music.youtube.com/watch?v=example"], {
+    ...opts,
+    format: "wav",
+  }).jobs;
+  const directory = job.directory;
+  processes[0].finish({
+    code: 1,
+    stderr: "ERROR: Sign in to confirm you're not a bot",
+  });
+  await settle();
+  expect(job.status).toBe("failed");
+  q.retry(job.id, "zen");
+  expect(job.options).toEqual({
+    ...opts,
+    format: "wav",
+    cookiesBrowser: "zen",
+  });
+  expect(job.directory).toBe(directory);
+  expect(q.add([job.url], job.options).skipped).toBe(1);
+});
+test("Zen retry rejects unrelated sites and active duplicates without changing the job", async () => {
+  const q = setup();
+  q.start();
+  const [other, youtube] = q.add(
+    ["https://example.com", "https://youtu.be/clip"],
+    opts,
+  ).jobs;
+  for (const job of [other, youtube]) {
+    processes.at(-1)!.finish({ code: 1, stderr: "ERROR: Sign in" });
+    await settle();
+    expect(job.status).toBe("failed");
+  }
+  expect(() => q.retry(other.id, "zen")).toThrow(/YouTube/);
+  q.add([youtube.url], { ...opts, cookiesBrowser: "zen" });
+  expect(() => q.retry(youtube.id, "zen")).toThrow(/already queued/);
+  expect(youtube.options.cookiesBrowser).toBe("none");
+  expect(youtube.status).toBe("failed");
+});
 test("retry joins the end of FIFO after a queued cancellation", async () => {
   const q = setup();
   const [first, second] = q.add(

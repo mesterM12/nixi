@@ -26,7 +26,9 @@ Choose **More options → Cookies from** for one capture, or **Preferences → D
 
 ### Zen
 
-Choose **Zen** directly. Nixi passes Zen's own Firefox-compatible profile root to yt-dlp: `~/Library/Application Support/zen`, with `Zen` as a case fallback. yt-dlp reads the most recently active cookie database, including containers. Nixi does not substitute an unrelated Firefox profile.
+Choose **Zen (YouTube only)** to use Zen for YouTube previews, audio and video in both the dashboard and Raycast. Other links in the same batch stay signed out. Choose **No browser** to opt out for a capture. If a signed-out YouTube capture failed, choose **Retry with Zen** in either queue to keep the original folder and format. Ordinary **Retry** keeps the original cookie choice.
+
+Choose **Zen** to use it for all supported sites. Nixi passes Zen's own Firefox-compatible profile root to yt-dlp: `~/Library/Application Support/zen`, with `Zen` as a case fallback. yt-dlp reads the most recently active cookie database, including containers. Nixi does not substitute an unrelated Firefox profile.
 
 If no profile is found, open Zen, visit the source site and sign in, then check cookie access again.
 

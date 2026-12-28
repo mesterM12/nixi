@@ -87,6 +87,7 @@ test("failed and completed rows offer the correct recovery and file actions", as
           {
             ...job,
             status: "failed",
+            url: "https://www.youtube.com/watch?v=example",
             speed: null,
             error: "Sign in required",
             files: [{ name: "clip.mp3", path: "/tmp/a", size: 1024 }],
@@ -105,12 +106,14 @@ test("failed and completed rows offer the correct recovery and file actions", as
   expect(screen.getByText("MP3")).toBeVisible();
   expect(screen.getByText("Playlist")).toBeVisible();
   for (const name of [
+    "Retry with Zen",
     "Retry download",
     "Show in Finder",
     "Remove from history",
   ])
     await userEvent.click(screen.getByRole("button", { name }));
   expect(action.mock.calls).toEqual([
+    ["abc", "retry-zen"],
     ["abc", "retry"],
     ["abc", "reveal"],
     ["abc", "remove"],

@@ -99,6 +99,8 @@ request returns `201` with `{ "jobs": [...], "skipped": 0 }`. Duplicate active
 URLs with the same options are reported in `skipped`. The queue has a maximum
 of 1000 queued/active items.
 
+`cookiesBrowser: "zen-youtube"` uses Zen for YouTube links and no browser for other sites. Previews follow the same rule. Jobs store the resolved choice (`zen` or `none`) per URL.
+
 ### `GET /api/jobs/:id`
 
 Returns one job. Job statuses are `queued`, `extracting`, `downloading`,
@@ -117,6 +119,10 @@ remain available for retry/recovery according to the job state.
 
 Queues a failed or cancelled job at the end of the FIFO queue. A duplicate
 active job with the same URL and options prevents retry.
+
+### `POST /api/jobs/:id/retry-zen`
+
+Retry a failed YouTube job that used no browser cookies, switching only its browser to Zen. Rejects other jobs.
 
 ### `GET /api/jobs/:id/files/:index`
 

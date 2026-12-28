@@ -13,6 +13,7 @@ import {
   useNavigation,
 } from "@raycast/api";
 import { useEffect, useRef, useState } from "react";
+import { canRetryWithZen } from "../../src/lib/youtube";
 import { api, baseUrl, getStatus, isActive, Job, Snapshot } from "./nixi";
 const names: Record<string, string> = {
   queued: "Queued",
@@ -181,6 +182,13 @@ export default function Command() {
                     title="Show in Finder"
                     icon={Icon.Finder}
                     onAction={() => control(job, "reveal")}
+                  />
+                )}
+                {canRetryWithZen(job) && (
+                  <Action
+                    title="Retry with Zen"
+                    icon={Icon.ArrowClockwise}
+                    onAction={() => control(job, "retry-zen")}
                   />
                 )}
                 {["failed", "cancelled"].includes(job.status) && (

@@ -210,7 +210,7 @@ const contentDisposition = (name: string) =>
  * unsupported method/action falls through to the static/404 handlers.
  */
 const jobs = mount(
-  /^\/api\/jobs\/([a-f0-9-]+)(?:\/(cancel|retry|reveal|files)(?:\/(\d+))?)?$/,
+  /^\/api\/jobs\/([a-f0-9-]+)(?:\/(cancel|retry|retry-zen|reveal|files)(?:\/(\d+))?)?$/,
   (match) =>
     AppState.use(({ queue }) =>
       Effect.try({
@@ -242,11 +242,14 @@ const jobs = mount(
     ),
     when(
       "POST",
-      (input: JobInput) => input.action === "retry",
-      ({ job }) =>
-        AppState.use(({ queue }) => attempt(() => queue.retry(job.id))).pipe(
-          Effect.map(json),
-        ),
+      (input: JobInput) =>
+        input.action === "retry" || input.action === "retry-zen",
+      ({ job, action }) =>
+        AppState.use(({ queue }) =>
+          attempt(() =>
+            queue.retry(job.id, action === "retry-zen" ? "zen" : undefined),
+          ),
+        ).pipe(Effect.map(json)),
     ),
     when(
       "POST",

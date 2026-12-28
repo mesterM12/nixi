@@ -77,6 +77,14 @@ test("real Zen and Safari cookie readers authenticate previews and downloads, wi
     expect(
       (await request("/api/info", { url: media.url + "/auth.mp4" })).status,
     ).toBe(400);
+    const scopedCheck = await request("/api/cookies/check", {
+      cookiesBrowser: "zen-youtube",
+    });
+    expect(await scopedCheck.json()).toMatchObject({
+      browser: "zen-youtube",
+      ok: true,
+      count: 1,
+    });
     for (const browser of ["zen", "safari"]) {
       const check = await request("/api/cookies/check", {
         cookiesBrowser: browser,
