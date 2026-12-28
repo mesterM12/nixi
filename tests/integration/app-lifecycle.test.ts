@@ -1,4 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
@@ -29,17 +36,13 @@ const flush = async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
-/** A store whose only job is a legacy UUID-named capture folder that was
- * replaced by a symlink, which makes the startup migration throw. */
-function storeWithBrokenMigration() {
+function legacyFixture() {
   const root = mkdtempSync(join(tmpdir(), "nixi-app-lifecycle-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const id = "0b9f3c2e-1a2b-4c3d-8e9f-0123456789ab";
-  mkdirSync(join(root, "elsewhere"));
-  symlinkSync(join(root, "elsewhere"), join(root, id));
   const store = new Store(":memory:");
   const now = new Date().toISOString();
-  store.save({
+  const job: Job = {
     id,
     url: "https://example.com/v",
     title: "v",
@@ -62,9 +65,77 @@ function storeWithBrokenMigration() {
     logs: "",
     createdAt: now,
     updatedAt: now,
-  } satisfies Job);
+  };
+  return { root, store, job };
+}
+
+function storeWithBrokenMigration() {
+  const { root, store, job } = legacyFixture();
+  mkdirSync(join(root, "elsewhere"));
+  symlinkSync(join(root, "elsewhere"), job.directory);
+  store.save(job);
   return store;
 }
+
+function fileRequest(id: string, index: number) {
+  return new Request(`http://127.0.0.1:43174/api/jobs/${id}/files/${index}`, {
+    headers: { host: "127.0.0.1:43174" },
+  });
+}
+
+test("missing legacy media does not block startup or hide surviving files", async () => {
+  const { store, job } = legacyFixture();
+  mkdirSync(job.directory);
+  job.files = ["deleted.mp3", "kept.mp3"].map((name) => ({
+    name,
+    path: join(job.directory, name),
+    size: 4,
+  }));
+  writeFileSync(job.files[1].path, "kept");
+  store.save(job);
+  const app = createApp(store);
+  try {
+    expect((await app.fetch(fileRequest(job.id, 0))).status).toBe(404);
+    expect(await (await app.fetch(fileRequest(job.id, 1))).text()).toBe("kept");
+  } finally {
+    await app.shutdown();
+  }
+});
+
+test("a missing file cannot mask a symlink elsewhere in the same capture", () => {
+  const { root, store, job } = legacyFixture();
+  mkdirSync(job.directory);
+  const inside = join(job.directory, "linked");
+  symlinkSync(root, inside);
+  job.files = [
+    { name: "missing", path: join(job.directory, "missing"), size: 1 },
+    { name: "clip", path: join(inside, "clip"), size: 1 },
+  ];
+  store.save(job);
+  expect(() => createApp(store)).toThrow(/symlink/);
+  expect(store.db.isOpen).toBe(false);
+});
+
+test.each(["legacy", "dated"])("%s captures with canonical files under a linked download root still stream", async (kind) => {
+  const { root, store, job } = legacyFixture();
+  mkdirSync(join(root, "downloads"));
+  symlinkSync(join(root, "downloads"), join(root, "alias"));
+  job.directory = join(root, "alias", kind === "legacy" ? job.id : "2026-11-10_001");
+  mkdirSync(job.directory);
+  const path = join(job.directory, "clip.mp3");
+  writeFileSync(path, "clip");
+  job.files = [{ name: "clip.mp3", path: realpathSync(path), size: 4 }];
+  store.save(job);
+  const app = createApp(store);
+  try {
+    if (kind === "legacy") expect(store.jobs()[0].directory).not.toBe(job.directory);
+    const response = await app.fetch(fileRequest(job.id, 0));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("clip");
+  } finally {
+    await app.shutdown();
+  }
+});
 
 test("a failed startup migration closes the store and shuts the queue down", async () => {
   const shutdown = vi.spyOn(Queue.prototype, "shutdown");

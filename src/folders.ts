@@ -13,7 +13,16 @@ import {
   closeSync,
 } from "node:fs";
 import type { Job } from "./types";
-import { join, basename, dirname, relative, sep, resolve } from "node:path";
+import { join, basename, dirname, sep } from "node:path";
+import { Result, Schema } from "effect";
+import { PersistedJob } from "./effect/validation";
+import { relativeCapturePath, resolveCaptureDirectory } from "./contained-files";
+
+const decodeMarker = Schema.decodeUnknownResult(
+  Schema.fromJsonString(
+    Schema.Struct({ from: Schema.String, to: Schema.String, job: PersistedJob }),
+  ),
+);
 
 export function createCaptureDirectory(
   root: string,
@@ -47,23 +56,24 @@ export function createCaptureDirectory(
 function validateMigrationSource(job: Job) {
   if (lstatSync(job.directory).isSymbolicLink())
     throw new Error("A capture folder was replaced by a symlink.");
-  const directory = resolve(job.directory);
+  const directory = resolveCaptureDirectory(job.directory);
   return job.files.map((file) => {
-    const path = relative(directory, resolve(file.path));
-    if (!path || path === ".." || path.startsWith(`..${sep}`))
-      throw new Error("A capture file is outside its folder.");
+    const path = relativeCapturePath(job.directory, directory, file.path);
     // Validate every component before the rename. Migration must never
     // carry a legacy record containing a symlinked file or parent folder.
     let current = directory;
-    for (const component of path.split(sep)) {
+    const parts = path.split(sep);
+    for (const [index, component] of parts.entries()) {
       current = join(current, component);
-      const componentStat = lstatSync(current);
-      if (componentStat.isSymbolicLink())
+      const stat = lstatSync(current, { throwIfNoEntry: false });
+      // Users can delete individual files in Finder. Preserve their history
+      // and indices (including on replay); opening a missing file stays 404.
+      if (!stat) break;
+      if (stat.isSymbolicLink())
         throw new Error("A capture file or folder is a symlink.");
+      if (index === parts.length - 1 && !stat.isFile())
+        throw new Error("A capture file is not a regular file.");
     }
-    const stat = lstatSync(resolve(file.path));
-    if (stat.isSymbolicLink() || !stat.isFile())
-      throw new Error("A capture file is not a regular file.");
     return { file, path };
   });
 }
@@ -89,18 +99,19 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
     const marker = join(dirname(job.directory), `.nixi-migration-${job.id}.json`);
     if (existsSync(marker)) {
       try {
-        const intent = JSON.parse(readFileSync(marker, "utf8")) as {
-          from: string;
-          to: string;
-          job: Job;
-        };
+        const decoded = decodeMarker(readFileSync(marker, "utf8"));
+        if (Result.isFailure(decoded))
+          throw new Error("Invalid capture migration marker.");
+        const intent = decoded.success;
         if (
-          typeof intent.from !== "string" ||
-          typeof intent.to !== "string" ||
-          intent.job?.id !== job.id ||
-          intent.job.directory !== intent.to
+          intent.job.id !== job.id ||
+          intent.job.directory !== intent.to ||
+          intent.from !== join(dirname(job.directory), job.id) ||
+          dirname(intent.to) !== dirname(job.directory) ||
+          !/^\d{4}-\d{2}-\d{2}_\d+$/.test(basename(intent.to))
         )
           throw new Error("Invalid capture migration marker.");
+        const updated: Job = { ...intent.job, files: [...intent.job.files] };
 
         const sourceExists = existsSync(intent.from);
         const destinationExists = existsSync(intent.to);
@@ -115,28 +126,35 @@ export function migrateCaptureFolders(jobs: Job[], save: (job: Job) => void) {
         // the destination path until the source has actually been moved.
         if (intent.from === job.directory) {
           if (sourceExists && destinationExists) {
-            validateMigrationSource(job);
+            const files = validateMigrationSource(job);
+            if (
+              files.length !== updated.files.length ||
+              files.some(
+                ({ path }, i) => join(intent.to, path) !== updated.files[i].path,
+              )
+            )
+              throw new Error("Invalid capture migration marker.");
             validateMigrationDestination(intent.to, true);
             rmdirSync(intent.to);
             renameSync(intent.from, intent.to);
             try {
-              save(intent.job);
+              save(updated);
             } catch (error) {
               renameSync(intent.to, intent.from);
               unlinkSync(marker);
               throw error;
             }
             unlinkSync(marker);
-            Object.assign(job, intent.job);
+            Object.assign(job, updated);
             changes.push({ id: job.id, from: intent.from, to: intent.to });
             continue;
           }
           if (!sourceExists && destinationExists) {
             // The rename completed, but the process crashed before saving.
             validateMigrationDestination(intent.to);
-            validateMigrationSource(intent.job);
-            save(intent.job);
-            Object.assign(job, intent.job);
+            validateMigrationSource(updated);
+            save(updated);
+            Object.assign(job, updated);
             unlinkSync(marker);
             changes.push({ id: job.id, from: intent.from, to: intent.to });
             continue;

@@ -22,5 +22,9 @@ interruption. `JobStore.fromStore` deliberately does not close its input.
 
 Capture-folder migration writes a private intent marker before renaming and
 removes it only after the database row is saved. If the process crashes after
-the rename, the marker is replayed idempotently on restart. Constructor failures
-close the partially opened SQLite connection before the error is returned.
+the rename, the marker is replayed idempotently on restart. Replay validates
+the marker and its embedded job before renaming or saving. Missing media
+doesn't block migration: the original file indices are preserved and requests
+for deleted files return 404. Symlinks in a capture are still rejected.
+Constructor failures close the partially opened SQLite connection before the
+error is returned.

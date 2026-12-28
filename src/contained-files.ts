@@ -154,6 +154,23 @@ export function resolveCaptureDirectory(directory: string): string {
   return path;
 }
 
+/** Older jobs stored canonical file paths but kept the configured spelling
+ * of the capture folder. Accept either prefix, never resolve links in the
+ * file path itself. The caller checks each component below the real folder. */
+export function relativeCapturePath(
+  directory: string,
+  realDirectory: string,
+  path: string,
+): string {
+  if (!isAbsolute(path)) throw unsafe(OUTSIDE);
+  const normalized = resolve(path);
+  const rel = relative(directory, normalized);
+  if (!isOutside(rel)) return rel;
+  const canonical = relative(realDirectory, normalized);
+  if (isOutside(canonical)) throw unsafe(OUTSIDE);
+  return canonical;
+}
+
 export type ContainedFile = {
   /** Symlink-free path of the file. */
   readonly path: string;
@@ -170,15 +187,8 @@ export function inspectContainedFile(
   directory: string,
   path: string,
 ): ContainedFile {
-  if (!isAbsolute(directory) || !isAbsolute(path)) throw unsafe(OUTSIDE);
-  // Normalize before the containment check. Otherwise a lexical `..` can
-  // escape the capture directory while each lstat below still sees a real
-  // directory (for example, capture/sub/../sibling).
-  const normalizedDirectory = resolve(directory);
-  const normalizedPath = resolve(path);
-  const rel = relative(normalizedDirectory, normalizedPath);
-  if (isOutside(rel)) throw unsafe(OUTSIDE);
-  let current = resolveCaptureDirectory(normalizedDirectory);
+  let current = resolveCaptureDirectory(directory);
+  const rel = relativeCapturePath(directory, current, path);
   const parts = rel.split(sep);
   let stats: Stats | undefined;
   for (const [index, part] of parts.entries()) {
